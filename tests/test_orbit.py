@@ -11,6 +11,7 @@ import io
 import json
 import os
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -1127,10 +1128,69 @@ class OrbitTests(unittest.TestCase):
         self.assertIn("hasSignInBtn", src)
         self.assertIn("bard-sidenav", src)
 
+    def test_approval_detection_excludes_thinking_headers_and_past_tense(self) -> None:
+        captured_js: List[str] = []
+
+        class _DummyCDP:
+            def eval_js(self, expr: str) -> Any:
+                captured_js.append(expr)
+                return {
+                    "href": orbit.GEMINI_APP_URL,
+                    "signedOut": False,
+                    "hasComposer": True,
+                    "isGenerating": False,
+                    "hasStopButton": False,
+                    "hasProgress": False,
+                    "responseCount": 1,
+                    "lastResponse": "Approved P1-E4.",
+                    "activeModel": "Neon",
+                    "approvalPrompt": None,
+                    "errorBanner": None,
+                }
+
+        state = orbit_browser.inspect_page_state(_DummyCDP(), orbit.load_selectors())  # type: ignore[arg-type]
+        self.assertIsNone(state["approvalPrompt"])
+        self.assertEqual(len(captured_js), 1)
+        js_code = captured_js[0]
+        for marker in (
+            ".thinking-header",
+            ".spark-thinking-container",
+            "message-content",
+            "bard-sidenav",
+            'b.classList.contains("done")',
+            "matchesApprovalKw",
+            "inDialog",
+            "inViewport",
+        ):
+            self.assertIn(marker, js_code)
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            match = re.search(
+                r"const escapeRe = .*?const matchesApprovalKw = .*?\n      \};",
+                js_code,
+                re.DOTALL,
+            )
+            assert match is not None
+            probe_js = (
+                match.group(0)
+                + "\n"
+                + """
+const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
+assert(!matchesApprovalKw("Approved P1-E4 implementation and finalized architectural scope locks.", "Approve"), "past tense should not match");
+assert(!matchesApprovalKw("Approved P1-E4.", "Approve"), "short past tense should not match");
+assert(matchesApprovalKw("Approve", "Approve"), "exact Approve should match");
+assert(matchesApprovalKw("Allow once", "Allow once"), "exact Allow once should match");
+assert(matchesApprovalKw("允许一次", "允许一次"), "CJK CTA should match");
+assert(!matchesApprovalKw("这是一段很长很长的包含允许一次的说明文字在正文里面出现了超过二十四个字符", "允许一次"), "long prose should not match CJK CTA");
+"""
+            )
+            subprocess.run([node_bin, "-e", probe_js], check=True, capture_output=True, text=True)
+
     def test_plugin_manifest_and_skill_md_strict_compliance(self) -> None:
         manifest = json.loads(PLUGIN_JSON.read_text(encoding="utf-8"))
         self.assertEqual(manifest["name"], "orbit")
-        self.assertEqual(manifest["version"], "2.1.1")
+        self.assertEqual(manifest["version"], "2.1.2")
         self.assertFalse(manifest["name"].startswith(("antigravity", "gemini", "claude", "cursor")))
         self.assertFalse(
             manifest["displayName"].lower().startswith(("antigravity", "gemini", "claude", "cursor"))

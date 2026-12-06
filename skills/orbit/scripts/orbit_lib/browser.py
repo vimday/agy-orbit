@@ -160,13 +160,50 @@ def inspect_page_state(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[str, 
         }}
       }}
 
-      const buttons = Array.from(document.querySelectorAll("button, [role='button'], [role='tab'], [role='radio']"));
+      const escapeRe = (s) => s.replace(/[.*+?^${{}}()|[\\]\\\\]/g, "\\\\$&");
+      const matchesApprovalKw = (text, kw) => {{
+        const t = (text || "").trim().replace(/\\s+/g, " ");
+        if (!t || t.length > 48) return false;
+        const lowT = t.toLowerCase();
+        const lowK = kw.toLowerCase();
+        if (lowT === lowK) return true;
+        if (/^[\\x00-\\x7F]+$/.test(lowK)) {{
+          return new RegExp("(^|\\\\b)" + escapeRe(lowK) + "(\\\\b|$)", "i").test(t);
+        }}
+        return t.length <= 24 && lowT.includes(lowK);
+      }};
+      const excludedSel = [
+        'bard-sidenav',
+        'side-navigation-content',
+        '[role="navigation"]',
+        'nav',
+        'aside',
+        'user-query',
+        '[data-message-author-role="user"]',
+        'message-content',
+        '.thinking-header',
+        '.spark-thinking-container',
+        ...cfg.thought_containers
+      ].join(", ");
+      const buttons = Array.from(
+        document.querySelectorAll(
+          'button, [role="dialog"] [role="button"], mat-dialog-container [role="button"], .cdk-overlay-pane [role="button"]'
+        )
+      );
       let approvalPrompt = null;
       for (const b of buttons) {{
         if (!isVisible(b)) continue;
-        const label = ((b.innerText || "") + " " + (b.getAttribute("aria-label") || "")).trim();
+        if (b.disabled || b.getAttribute("aria-disabled") === "true") continue;
+        if (b.classList.contains("done") || b.classList.contains("completed")) continue;
+        if (b.closest(excludedSel)) continue;
+        const r = b.getBoundingClientRect();
+        const inDialog = Boolean(b.closest('[role="dialog"], mat-dialog-container, .cdk-overlay-pane'));
+        const inViewport = r.bottom >= 0 && r.top <= (window.innerHeight || 1200);
+        if (!inDialog && !inViewport) continue;
+        const txt = (b.innerText || "").trim();
+        const aria = (b.getAttribute("aria-label") || "").trim();
         for (const kw of cfg.approval_keywords) {{
-          if (label && label.toLowerCase().includes(kw.toLowerCase())) {{
+          if (matchesApprovalKw(txt, kw) || matchesApprovalKw(aria, kw)) {{
             approvalPrompt = kw;
             break;
           }}
