@@ -102,10 +102,10 @@ python3 skills/orbit/scripts/orbit.py --doctor
 # Verify Reviewer Chrome and active Gemini model
 python3 skills/orbit/scripts/orbit.py --doctor --expect-model "Neon"
 
-# Enable Stop-hook autopilot for the current Antigravity session
-python3 skills/orbit/scripts/orbit.py auto on --mode chat --preset autopilot
+# Enable Stop-hook autopilot for the current Antigravity session (defaults: --mode task --model Neon --preset autopilot)
+python3 skills/orbit/scripts/orbit.py auto on
 
-# Run a single review or research audit (zh or en templates)
+# Run a single review or research audit (defaults: --mode task --model Neon; override with --mode chat --model auto)
 python3 skills/orbit/scripts/orbit.py --preset code-review --lang en --summary "Added backpressure queue"
 
 # Preview outgoing prompt & secret scan without touching Chrome

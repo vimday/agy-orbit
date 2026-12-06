@@ -25,15 +25,15 @@ Run these commands from your **target project repository root** (never `cd` into
 # 1. Verify Reviewer Chrome CDP connection (bypasses HTTP_PROXY) and report active model
 python3 "$ORBIT_PY" --cwd "$PWD" --doctor --expect-model "Neon"
 
-# 2. Toggle Stop-hook autopilot for the current Antigravity conversationId (defaults to --preset autopilot)
-python3 "$ORBIT_PY" --cwd "$PWD" auto on --mode chat
+# 2. Toggle Stop-hook autopilot for the current Antigravity conversationId (defaults: --mode task --model Neon --preset autopilot)
+python3 "$ORBIT_PY" --cwd "$PWD" auto on
 python3 "$ORBIT_PY" --cwd "$PWD" auto off
 
 # 3. Preview exact outbound payload and run pre-flight secret scan without touching Chrome
 python3 "$ORBIT_PY" --cwd "$PWD" --dry-run --preset code-review --summary "Refactored order state machine"
 
-# 4. Run a local diff/attachment review (zero git push required; auto-uploads bundle if diff > 5KB)
-python3 "$ORBIT_PY" --cwd "$PWD" --mode chat --context auto --preset code-review --summary <<'EOF'
+# 4. Run a local diff/attachment review (defaults to Task mode + Neon model, zero git push; pass --mode chat or --model auto to override)
+python3 "$ORBIT_PY" --cwd "$PWD" --context auto --preset code-review --summary <<'EOF'
 Implemented lock-free state transitions and boundary unit tests.
 EOF
 
@@ -67,7 +67,7 @@ Never run `git commit` or `git push` unless the user or repository policy explic
 ## Safety Guards & Model Checks
 
 - **Pre-flight secret scan**: Blocks private keys, API tokens, `.env*`, `*.pem`, `*.key`, `*.secret`, `keys/*`, `*credentials*.json`, `*secrets.{json,yaml,yml,toml}`, and custom `.orbitignore` globs (`exit 15`). Copy `.orbitignore.example` to `.orbitignore` for project-specific paths (such as `INTERNAL_NOTES.md` or holdout dirs).
-- **Model drift warning**: Pass `--expect-model "Neon"` (or `"Carbon"`) to emit a non-blocking warning on stderr if a Gemini tab reverted to a default model.
+- **Model selection & drift warning**: By default Orbit targets **Task** mode (`--mode task`) and automatically selects **Neon** (`--model Neon`) from the Gemini Web model menu; pass `--model auto` to keep the browser's current model, or `--expect-model` to warn on stderr if a tab does not match.
 
 ## Gotchas
 

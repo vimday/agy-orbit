@@ -52,6 +52,8 @@ class MockCDPServer:
         self.navigated_urls: List[str] = []
         self.uploaded_files: List[List[str]] = []
         self.mode_switches: List[str] = []
+        self.model_switches: List[str] = []
+        self.available_models: List[str] = ["Carbon", "Neon"]
 
         self._ws_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._ws_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -309,8 +311,19 @@ class MockCDPServer:
         if ("Upload" in expr and "aria-label" in expr) or "Upload files" in expr:
             return True
         if "mat-button-toggle" in expr:
-            self.mode_switches.append("task" if "タスク" in expr else "chat")
+            self.mode_switches.append("task" if '"Task"' in expr else "chat")
             return True
+        if "bard-mode-menu-button" in expr:
+            return True
+        if "chosen.click()" in expr:
+            m = re.search(r'const wanted = "([^"]+)"', expr)
+            wanted = (m.group(1) if m else "").lower()
+            for candidate in self.available_models:
+                if wanted and wanted in candidate.lower():
+                    self.active_model = candidate
+                    self.model_switches.append(candidate)
+                    return candidate
+            return ""
         if "selectAllChildren" in expr:
             cur_buf.clear()
             return True
@@ -925,6 +938,49 @@ class OrbitTests(unittest.TestCase):
         self.assertIn("hasSignInBtn", src)
         self.assertIn("bard-sidenav", src)
 
+    def test_default_task_mode_and_neon_model_auto_switch(self) -> None:
+        ws = Path(self.tmpdir.name) / "neon-ws"
+        ws.mkdir()
+        self.server.active_model = "Carbon"
+        self.server.available_models = ["Carbon", "Neon"]
+        self.server.reply_queue.append("[VERDICT]: PASS_DONE\n\n## 1. Review Findings\nClean.")
+
+        rc = orbit.main([*self._base_args("conv:task-neon"), "--cwd", str(ws), "--summary", "Default task+neon"])
+        self.assertEqual(rc, orbit.EXIT_PASS_DONE)
+        self.assertEqual(self.server.mode_switches, ["task"])
+        self.assertEqual(self.server.model_switches, ["Neon"])
+        rec = orbit.LockedJsonStore(self.data_dir / "sessions.json").get("conv:task-neon")
+        assert rec is not None
+        self.assertEqual(rec["mode"], "task")
+        self.assertEqual(rec["last_model"], "Neon")
+
+        # --model auto keeps current browser model without switching
+        self.server.active_model = "Carbon"
+        self.server.reply_queue.append("[VERDICT]: PASS_DONE\n\n## 1. Review Findings\nClean.")
+        rc_auto = orbit.main(
+            [*self._base_args("conv:model-auto"), "--cwd", str(ws), "--model", "auto", "--summary", "Keep current model"]
+        )
+        self.assertEqual(rc_auto, orbit.EXIT_PASS_DONE)
+        self.assertEqual(self.server.model_switches, ["Neon"])
+
+        # Unavailable target model warns gracefully without failing
+        err_buf = io.StringIO()
+        self.server.reply_queue.append("[VERDICT]: PASS_DONE\n\n## 1. Review Findings\nClean.")
+        with contextlib.redirect_stderr(err_buf):
+            rc_missing = orbit.main(
+                [
+                    *self._base_args("conv:model-missing"),
+                    "--cwd",
+                    str(ws),
+                    "--model",
+                    "NonExistentModel",
+                    "--summary",
+                    "Missing model graceful warning",
+                ]
+            )
+        self.assertEqual(rc_missing, orbit.EXIT_PASS_DONE)
+        self.assertIn("[MODEL_WARNING]", err_buf.getvalue())
+
     def test_auto_on_defaults_to_autopilot_preset_and_rebuttal_bypasses_anti_spin(self) -> None:
         ws = Path(self.tmpdir.name) / "rebuttal-ws"
         ws.mkdir()
@@ -935,6 +991,8 @@ class OrbitTests(unittest.TestCase):
         cfg = orbit.LockedJsonStore(self.data_dir / "autopilot.json").get("conv:auto-default")
         assert cfg is not None
         self.assertEqual(cfg["preset"], "autopilot")
+        self.assertEqual(cfg["mode"], "task")
+        self.assertEqual(cfg["model"], "Neon")
 
         self.server.reply_queue.extend(
             [

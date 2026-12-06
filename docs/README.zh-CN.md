@@ -92,7 +92,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -Plugin
 python3 skills/orbit/scripts/orbit.py --doctor --expect-model "Neon"
 ```
 
-首次运行会自动以独立目录 `~/.gemini-task-reviewer` 启动 Chrome（满足 Chrome 136+ 安全要求，与主力浏览器隔离）。在窗口中登录一次 `https://gemini.google.com/app`，切换好 **Gemini 4 Neon / Carbon** 模型后最小化即可。
+首次运行会自动以独立目录 `~/.gemini-task-reviewer` 启动 Chrome（满足 Chrome 136+ 安全要求，与主力浏览器隔离）。在窗口中登录一次 `https://gemini.google.com/app` 即可；Orbit 默认使用 **Task 模式（`--mode task`）并自动切换至高思考深度 `Neon` 模型（`--model Neon`）**，如需轻量对话或保持账号默认模型可传 `--mode chat --model auto`。
 
 ## 常用预设与诊断命令
 

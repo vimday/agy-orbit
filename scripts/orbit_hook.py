@@ -108,7 +108,8 @@ def handle_stop(payload: Dict[str, Any], base_dir: Path, orbit_mod: Any) -> Dict
             {
                 "enabled": True,
                 "workspace": cfg.get("workspace", cwd),
-                "mode": cfg.get("mode", "chat"),
+                "mode": cfg.get("mode", "task"),
+                "model": cfg.get("model", "Neon"),
                 "preset": cfg.get("preset", "autopilot"),
                 "lang": cfg.get("lang", "zh"),
                 "consecutive_hook_nudges": 0,
@@ -136,13 +137,15 @@ def handle_stop(payload: Dict[str, Any], base_dir: Path, orbit_mod: Any) -> Dict
 
     auto_store.upsert(session_key, {"consecutive_hook_nudges": nudges + 1})
 
-    mode = cfg.get("mode", "chat")
+    mode = cfg.get("mode", "task")
+    model = str(cfg.get("model") or "Neon").strip()
     preset = cfg.get("preset", "autopilot")
     lang = cfg.get("lang", "zh")
     cwd_flag = f'--cwd "{cwd}" ' if cwd else ""
+    model_flag = f'--model "{model}" ' if model else ""
     cmd_hint = (
         f'python3 "{ORBIT_SCRIPT}" {cwd_flag}--session "{session_key}" '
-        f'--mode {mode} --preset {preset} --lang {lang} --summary "<concise summary>"'
+        f'--mode {mode} {model_flag}--preset {preset} --lang {lang} --summary "<concise summary>"'
     )
 
     if last_verdict == "PASS_CONTINUE" and last_fp == current_fp:

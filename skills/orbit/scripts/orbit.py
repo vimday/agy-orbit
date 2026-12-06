@@ -161,11 +161,21 @@ DEFAULT_SELECTORS: Dict[str, Any] = {
         "ファイルをアップロード",
     ],
     "model_selector": [
-        'button[data-test-id*="model" i]',
         '[data-test-id="bard-mode-menu-button"]',
+        'button[data-test-id*="model" i]',
         "button.logo-pill-btn",
         'button[aria-label*="model" i]',
         'button[aria-label*="模型"]',
+        'button[aria-label*="模式选择器"]',
+    ],
+    "model_menu_items": [
+        'button[role="menuitem"]',
+        'button[role="menuitemradio"]',
+        '[role="menuitem"]',
+        '[role="menuitemradio"]',
+        '[role="option"]',
+        ".mat-mdc-menu-item",
+        ".cdk-overlay-pane button",
     ],
     "task_toggle_keywords": ["Task", "Tasks", "任务", "タスク"],
     "chat_toggle_keywords": ["Chat", "对话", "對話", "聊天", "チャット"],
@@ -1353,6 +1363,82 @@ def switch_gemini_mode(cdp: CDPSession, selectors: Dict[str, Any], mode: str) ->
     return result
 
 
+def switch_gemini_model(cdp: CDPSession, selectors: Dict[str, Any], target_model: str) -> Tuple[bool, str]:
+    """Ensure the active Gemini web model matches target_model (e.g., 'Neon')."""
+    wanted = (target_model or "").strip()
+    if not wanted or wanted.lower() in ("auto", "default", "none"):
+        return True, ""
+
+    cur_state = inspect_page_state(cdp, selectors)
+    cur_model = str(cur_state.get("activeModel") or "")
+    if cur_model and wanted.lower() in cur_model.lower():
+        return True, cur_model
+
+    open_menu_js = f"""
+    (() => {{
+      for (const sel of {json.dumps(selectors.get("model_selector", []))}) {{
+        for (const el of document.querySelectorAll(sel)) {{
+          const r = el.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) {{
+            el.click();
+            return true;
+          }}
+        }}
+      }}
+      return false;
+    }})()
+    """
+    if not cdp.eval_js(open_menu_js):
+        return False, cur_model
+
+    time.sleep(0.45)
+
+    pick_model_js = f"""
+    (() => {{
+      const wanted = {json.dumps(wanted.lower())};
+      const itemSels = {json.dumps(selectors.get("model_menu_items", []))};
+      const seen = new Set();
+      const matches = [];
+      for (const sel of itemSels) {{
+        for (const el of document.querySelectorAll(sel)) {{
+          if (seen.has(el)) continue;
+          seen.add(el);
+          if (el.closest('bard-sidenav, side-navigation-content, [role="navigation"], nav, aside')) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) continue;
+          const txt = (el.innerText || "").trim().replace(/\\s+/g, " ");
+          const aria = (el.getAttribute("aria-label") || "").trim().replace(/\\s+/g, " ");
+          const combined = (txt + " " + aria).toLowerCase();
+          if (combined.includes(wanted)) {{
+            matches.push({{ el, score: (txt || aria).length }});
+          }}
+        }}
+      }}
+      if (matches.length === 0) return "";
+      matches.sort((a, b) => a.score - b.score);
+      const chosen = matches[0].el;
+      chosen.click();
+      return (chosen.innerText || chosen.getAttribute("aria-label") || "").trim();
+    }})()
+    """
+    clicked_label = str(cdp.eval_js(pick_model_js) or "")
+    if not clicked_label:
+        cdp.call(
+            "Input.dispatchKeyEvent",
+            {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27},
+        )
+        cdp.call(
+            "Input.dispatchKeyEvent",
+            {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27},
+        )
+        return False, cur_model
+
+    time.sleep(0.5)
+    new_state = inspect_page_state(cdp, selectors)
+    new_model = str(new_state.get("activeModel") or clicked_label)
+    return (wanted.lower() in new_model.lower()), new_model
+
+
 def upload_attachment_via_cdp(
     cdp: CDPSession,
     selectors: Dict[str, Any],
@@ -1691,6 +1777,7 @@ def handle_auto_toggle(args: argparse.Namespace, data_dir: Path) -> int:
                 "enabled": True,
                 "workspace": str(git_snap["root"]),
                 "mode": args.mode,
+                "model": args.model,
                 "preset": effective_preset,
                 "lang": args.lang,
                 "consecutive_hook_nudges": 0,
@@ -1703,11 +1790,15 @@ def handle_auto_toggle(args: argparse.Namespace, data_dir: Path) -> int:
                 "enabled": True,
                 "session_key": session_key,
                 "mode": args.mode,
+                "model": args.model,
                 "preset": effective_preset,
                 "lang": args.lang,
             },
         )
-        print(f"[ORBIT_AUTOPILOT]: ENABLED for session='{session_key}' (mode={rec['mode']}, preset={rec['preset']})")
+        print(
+            f"[ORBIT_AUTOPILOT]: ENABLED for session='{session_key}' "
+            f"(mode={rec['mode']}, model={rec['model']}, preset={rec['preset']})"
+        )
         return EXIT_PASS_DONE
 
     if action == "off":
@@ -1737,7 +1828,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Autopilot state when using 'orbit.py auto'",
     )
     parser.add_argument("--session", help="Explicit 1-to-1 session key (defaults to active conversationId or <repo>:<branch>)")
-    parser.add_argument("--mode", choices=["task", "chat"], default="chat", help="Gemini Web mode (default: chat)")
+    parser.add_argument("--mode", choices=["task", "chat"], default="task", help="Gemini Web mode (default: task)")
+    parser.add_argument(
+        "--model",
+        default="Neon",
+        help="Target Gemini Web model to auto-select (default: Neon; pass 'auto' to keep browser default)",
+    )
     parser.add_argument(
         "--context",
         choices=["auto", "diff", "upload", "github"],
@@ -1988,6 +2084,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                         pre_state = inspect_page_state(cdp, selectors)
                         baseline_count = int(pre_state.get("responseCount", 0))
                         baseline_last = str(pre_state.get("lastResponse") or "")
+                target_model = (args.model or "").strip()
+                if target_model and target_model.lower() not in ("auto", "default", "none"):
+                    switched_ok, switched_model = switch_gemini_model(cdp, selectors, target_model)
+                    if not switched_ok:
+                        print(
+                            f"[MODEL_WARNING]: Could not switch Gemini web model to '{target_model}' (active='{switched_model or 'unknown'}').",
+                            file=sys.stderr,
+                        )
+                    pre_state = inspect_page_state(cdp, selectors)
+                    baseline_count = int(pre_state.get("responseCount", 0))
+                    baseline_last = str(pre_state.get("lastResponse") or "")
                 active_model = str(pre_state.get("activeModel") or "")
                 if args.expect_model and active_model and args.expect_model.lower() not in active_model.lower():
                     print(
