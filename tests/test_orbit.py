@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import http.server
 import importlib.util
+import io
 import json
 import os
 import re
@@ -280,6 +282,8 @@ class MockCDPServer:
     def _eval_js(self, tab: Dict[str, Any], expr: str, cur_buf: List[str]) -> Any:
         if expr.strip() == "location.href":
             return tab["url"]
+        if "document.execCommand" in expr:
+            return False
         if "composerProbes" in expr:
             return {
                 "pathPattern": "/app/<REDACTED_THREAD_ID>",
@@ -771,14 +775,6 @@ class OrbitTests(unittest.TestCase):
         self.assertEqual(len(self.server.tabs), 1)
 
     def test_install_sh_syntax_and_worktree_exclude(self) -> None:
-        subprocess.run(
-            ["bash", "-n", str(REPO_ROOT / "scripts" / "install.sh")],
-            check=True,
-        )
-        subprocess.run(
-            ["bash", "-n", str(REPO_ROOT / "skills" / "orbit" / "scripts" / "launch_reviewer_chrome.sh")],
-            check=True,
-        )
         main_repo = Path(self.tmpdir.name) / "main-repo"
         worktree_dir = Path(self.tmpdir.name) / "wt-branch"
         main_repo.mkdir()
@@ -791,12 +787,37 @@ class OrbitTests(unittest.TestCase):
         subprocess.run(["git", "worktree", "add", str(worktree_dir), "-b", "wt-feat"], cwd=main_repo, check=True, capture_output=True)
 
         cfg_dir = Path(self.tmpdir.name) / "gem-cfg"
-        subprocess.run(
-            ["bash", str(REPO_ROOT / "scripts" / "install.sh"), "--skill-only", "--attach-repo", str(worktree_dir)],
-            env={**os.environ, "GEMINI_CONFIG_DIR": str(cfg_dir)},
-            check=True,
-            capture_output=True,
-        )
+        if sys.platform == "win32":
+            subprocess.run(
+                [
+                    "powershell",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(REPO_ROOT / "scripts" / "install.ps1"),
+                    "-AttachRepo",
+                    str(worktree_dir),
+                ],
+                env={**os.environ, "GEMINI_CONFIG_DIR": str(cfg_dir)},
+                check=True,
+                capture_output=True,
+            )
+        else:
+            subprocess.run(
+                ["bash", "-n", str(REPO_ROOT / "scripts" / "install.sh")],
+                check=True,
+            )
+            subprocess.run(
+                ["bash", "-n", str(REPO_ROOT / "skills" / "orbit" / "scripts" / "launch_reviewer_chrome.sh")],
+                check=True,
+            )
+            subprocess.run(
+                ["bash", str(REPO_ROOT / "scripts" / "install.sh"), "--skill-only", "--attach-repo", str(worktree_dir)],
+                env={**os.environ, "GEMINI_CONFIG_DIR": str(cfg_dir)},
+                check=True,
+                capture_output=True,
+            )
+
         self.assertTrue((worktree_dir / "GEMINI.md").exists())
         exclude_rel = subprocess.run(
             ["git", "-C", str(worktree_dir), "rev-parse", "--git-path", "info/exclude"],
@@ -806,6 +827,147 @@ class OrbitTests(unittest.TestCase):
         ).stdout.strip()
         exclude_path = Path(exclude_rel) if Path(exclude_rel).is_absolute() else (worktree_dir / exclude_rel)
         self.assertIn("/GEMINI.md", exclude_path.read_text(encoding="utf-8"))
+
+    def test_redact_strips_sensitive_file_diffs_completely(self) -> None:
+        repo = Path(self.tmpdir.name) / "redact-files-repo"
+        repo.mkdir()
+        subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+        (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        (repo / ".orbitignore").write_text("INTERNAL_NOTES.md\n", encoding="utf-8")
+        subprocess.run(["git", "add", "app.py", ".orbitignore"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+        (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+        (repo / ".env").write_text("DB_PASS=plain_env_secret_999\n", encoding="utf-8")
+        (repo / "INTERNAL_NOTES.md").write_text("strategy_weight = 0.87\n", encoding="utf-8")
+
+        rc_block = orbit.main(
+            [*self._base_args("conv:redact-file"), "--cwd", str(repo), "--dry-run", "--summary", "Check secrets"]
+        )
+        self.assertEqual(rc_block, orbit.EXIT_SECRET_BLOCKED)
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc_dry = orbit.main(
+                [
+                    *self._base_args("conv:redact-file"),
+                    "--cwd",
+                    str(repo),
+                    "--dry-run",
+                    "--redact",
+                    "--summary",
+                    "Check redacted dry run",
+                ]
+            )
+        self.assertEqual(rc_dry, orbit.EXIT_PASS_DONE)
+        dry_out = buf.getvalue()
+        self.assertNotIn("plain_env_secret_999", dry_out)
+        self.assertNotIn("strategy_weight = 0.87", dry_out)
+        self.assertIn("[REDACTED_SENSITIVE_FILE:", dry_out)
+        self.assertIn("+x = 2", dry_out)
+
+        self.server.reply_queue.append("[VERDICT]: PASS_DONE\n\n## 1. Review Findings\nClean.")
+        rc_up = orbit.main(
+            [
+                *self._base_args("conv:redact-file-up"),
+                "--cwd",
+                str(repo),
+                "--context",
+                "upload",
+                "--redact",
+                "--summary",
+                "Check redacted bundle",
+            ]
+        )
+        self.assertEqual(rc_up, orbit.EXIT_PASS_DONE)
+        bundle = self.data_dir / "logs" / "conv_redact-file-up" / "orbit-bundle-r01.md"
+        bundle_txt = bundle.read_text(encoding="utf-8")
+        self.assertNotIn("plain_env_secret_999", bundle_txt)
+        self.assertNotIn("strategy_weight = 0.87", bundle_txt)
+        self.assertIn("[REDACTED_SENSITIVE_FILE:", bundle_txt)
+        self.assertIn("+x = 2", bundle_txt)
+
+    def test_parse_verdict_strict_line_anchor(self) -> None:
+        self.assertEqual(
+            orbit.parse_verdict("- `[VERDICT]: PASS_DONE` — contract bullet item\nNo actual header."),
+            "UNKNOWN",
+        )
+        self.assertEqual(
+            orbit.parse_verdict("The contract requires [VERDICT]: PASS_DONE on line 1."),
+            "UNKNOWN",
+        )
+        self.assertEqual(
+            orbit.parse_verdict("[VERDICT]: NEEDS_REVISION\n\n## 1. Review Findings\nBug."),
+            "NEEDS_REVISION",
+        )
+        self.assertEqual(
+            orbit.parse_verdict("**[VERDICT]: PASS_CONTINUE**\n\nNext step."),
+            "PASS_CONTINUE",
+        )
+        self.assertEqual(
+            orbit.parse_verdict("## [VERDICT]: NEEDS_HUMAN_DECISION\n\nChoose."),
+            "NEEDS_HUMAN_DECISION",
+        )
+
+    def test_auto_on_defaults_to_autopilot_preset_and_rebuttal_bypasses_anti_spin(self) -> None:
+        ws = Path(self.tmpdir.name) / "rebuttal-ws"
+        ws.mkdir()
+        rc_auto = orbit.main(
+            ["auto", "on", "--data-dir", str(self.data_dir), "--cwd", str(ws), "--session", "conv:auto-default"]
+        )
+        self.assertEqual(rc_auto, orbit.EXIT_PASS_DONE)
+        cfg = orbit.LockedJsonStore(self.data_dir / "autopilot.json").get("conv:auto-default")
+        assert cfg is not None
+        self.assertEqual(cfg["preset"], "autopilot")
+
+        self.server.reply_queue.extend(
+            [
+                "[VERDICT]: NEEDS_REVISION\n\n## 1. Review Findings\nFalse positive.",
+                "[VERDICT]: PASS_DONE\n\n## 1. Review Findings\nAccepted rebuttal.",
+            ]
+        )
+        rc1 = orbit.main([*self._base_args("conv:reb"), "--cwd", str(ws), "--summary", "Round 1"])
+        self.assertEqual(rc1, orbit.EXIT_NEEDS_REVISION)
+
+        rc_spin = orbit.main([*self._base_args("conv:reb"), "--cwd", str(ws), "--summary", "No changes"])
+        self.assertEqual(rc_spin, orbit.EXIT_NO_CHANGES)
+
+        rc_reb = orbit.main(
+            [*self._base_args("conv:reb"), "--cwd", str(ws), "--rebuttal", "--summary", "Counter-evidence: test proves invariant"]
+        )
+        self.assertEqual(rc_reb, orbit.EXIT_PASS_DONE)
+
+    def test_decision_brief_contains_absolute_orbit_path_and_cwd(self) -> None:
+        ws = Path(self.tmpdir.name) / "brief-ws"
+        ws.mkdir()
+        self.server.reply_queue.append("[VERDICT]: NEEDS_HUMAN_DECISION\n\n## 4. Decision Options & Recommendation\nPick A or B.")
+        rc = orbit.main([*self._base_args("conv:brief-path"), "--cwd", str(ws), "--summary", "Hit fork"])
+        self.assertEqual(rc, orbit.EXIT_NEEDS_HUMAN_DECISION)
+        brief = self.data_dir / "logs" / "conv_brief-path" / "decision-brief.md"
+        txt = brief.read_text(encoding="utf-8")
+        self.assertIn(str(ORBIT_SCRIPT.resolve()), txt)
+        self.assertIn(f'--cwd "{ws.resolve()}"', txt)
+
+    def test_resolve_session_key_is_relative_cross_platform(self) -> None:
+        ws = Path(self.tmpdir.name) / "cross-ws"
+        nested = ws / "packages" / "core"
+        nested.mkdir(parents=True)
+        orbit.LockedJsonStore(self.data_dir / "active_conversations.json").upsert(
+            str(ws.resolve()),
+            {"conversationId": "conv-cross-123"},
+        )
+        orig_env = os.environ.pop("ORBIT_CONVERSATION_ID", None)
+        orig_agy = os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+        try:
+            key = orbit.resolve_session_key(None, nested, "cross-ws", "main", self.data_dir)
+            self.assertEqual(key, "conv:conv-cross-123")
+        finally:
+            if orig_env is not None:
+                os.environ["ORBIT_CONVERSATION_ID"] = orig_env
+            if orig_agy is not None:
+                os.environ["ANTIGRAVITY_CONVERSATION_ID"] = orig_agy
 
 
 if __name__ == "__main__":

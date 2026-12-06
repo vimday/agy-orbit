@@ -135,10 +135,12 @@ DEFAULT_SELECTORS: Dict[str, Any] = {
         '[data-test-id*="progress" i]',
     ],
     "response_containers": [
-        "message-content",
-        "model-response",
-        ".model-response-text",
+        "model-response message-content",
+        "model-response .model-response-text",
+        '[data-message-author-role="model"] message-content',
         '[data-message-author-role="model"]',
+        "model-response",
+        "message-content",
     ],
     "thought_containers": [
         "model-thoughts",
@@ -194,6 +196,25 @@ DEFAULT_SELECTORS: Dict[str, Any] = {
 
 class CDPError(RuntimeError):
     """Raised when Chrome DevTools Protocol communication fails."""
+
+
+def _ensure_utf8_stdio() -> None:
+    """Reconfigure stdout/stderr to UTF-8 on Windows cp1252 consoles."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def _is_path_within(child: Path, parent: Path) -> bool:
+    try:
+        return child == parent or child.is_relative_to(parent)
+    except AttributeError:  # pragma: no cover - Python <3.9 safety fallback
+        c_str = str(child)
+        p_str = str(parent).rstrip("/\\")
+        return c_str == p_str or c_str.startswith(p_str + os.sep)
 
 
 def default_data_dir() -> Path:
@@ -730,11 +751,19 @@ def resolve_session_key(
         return f"conv:{env_conv}"
 
     active_map = LockedJsonStore(data_dir / "active_conversations.json").list_all()
-    resolved_cwd = str(cwd.resolve())
+    resolved_cwd = cwd.resolve()
+    best_conv_id: Optional[str] = None
+    best_len = -1
     for ws_path, meta in active_map.items():
         if isinstance(meta, dict) and meta.get("conversationId"):
-            if resolved_cwd == ws_path or resolved_cwd.startswith(ws_path.rstrip("/") + "/"):
-                return f"conv:{meta['conversationId']}"
+            ws_resolved = Path(ws_path).resolve()
+            if _is_path_within(resolved_cwd, ws_resolved):
+                ws_len = len(str(ws_resolved))
+                if ws_len > best_len:
+                    best_len = ws_len
+                    best_conv_id = str(meta["conversationId"])
+    if best_conv_id:
+        return f"conv:{best_conv_id}"
     return f"{repo_name}:{branch}"
 
 
@@ -754,16 +783,61 @@ def load_orbitignore_globs(repo_root: Path) -> List[str]:
     return globs
 
 
+def _parse_git_diff_header_paths(header_line: str) -> Tuple[str, str]:
+    rest = header_line[len("diff --git "):].strip()
+    m = re.match(r'^"?a/(.+?)"?\s+"?b/(.+?)"?$', rest)
+    if m:
+        return m.group(1), m.group(2)
+    return "", ""
+
+
+def strip_sensitive_file_diffs(diff_patch: str, sensitive_files: List[str]) -> str:
+    """Replace full diff hunks for matched sensitive files with redaction placeholders."""
+    if not diff_patch or not sensitive_files:
+        return diff_patch
+
+    sensitive_set = {f.replace("\\", "/").strip('"') for f in sensitive_files}
+    sections: List[str] = []
+    cur_lines: List[str] = []
+
+    for line in diff_patch.splitlines(keepends=True):
+        if line.startswith("diff --git "):
+            if cur_lines:
+                sections.append("".join(cur_lines))
+            cur_lines = [line]
+        else:
+            cur_lines.append(line)
+    if cur_lines:
+        sections.append("".join(cur_lines))
+
+    out: List[str] = []
+    for sec in sections:
+        first_line = sec.splitlines()[0] if sec else ""
+        if first_line.startswith("diff --git "):
+            p1, p2 = _parse_git_diff_header_paths(first_line)
+            if p1 in sensitive_set or p2 in sensitive_set:
+                display = p2 or p1
+                out.append(
+                    f"diff --git a/{display} b/{display}\n"
+                    f"# [REDACTED_SENSITIVE_FILE: {display} — contents stripped by Orbit security scanner]\n"
+                )
+                continue
+        out.append(sec)
+    return "".join(out)
+
+
 def scan_outbound_payload(
     *,
     texts: List[str],
     changed_files: List[str],
     repo_root: Path,
     redact: bool = False,
+    diff_text_index: Optional[int] = None,
 ) -> Tuple[List[str], List[str]]:
     """Return (sanitized_texts, findings). If redact=False and findings non-empty, caller must block."""
     globs = load_orbitignore_globs(repo_root)
     findings: List[str] = []
+    matched_sensitive_files: List[str] = []
 
     for rel_file in changed_files:
         norm = rel_file.replace("\\", "/")
@@ -771,10 +845,18 @@ def scan_outbound_payload(
         for pat in globs:
             if fnmatch.fnmatch(norm, pat) or fnmatch.fnmatch(base, pat):
                 findings.append(f"Sensitive file touched in diff: '{norm}' (matched '{pat}')")
+                matched_sensitive_files.append(norm)
                 break
 
+    working_texts = list(texts)
+    if redact and matched_sensitive_files and diff_text_index is not None and 0 <= diff_text_index < len(working_texts):
+        working_texts[diff_text_index] = strip_sensitive_file_diffs(
+            working_texts[diff_text_index],
+            matched_sensitive_files,
+        )
+
     sanitized: List[str] = []
-    for text in texts:
+    for text in working_texts:
         updated = text
         for label, regex in SECRET_PATTERNS:
             matches = list(regex.finditer(updated))
@@ -820,7 +902,9 @@ def build_prompt_and_bundle(
 
     changed_files = git_snap["changed_files"] if effective_mode in ("diff", "upload") else []
     texts_to_scan = [summary, decision or ""]
+    diff_idx: Optional[int] = None
     if effective_mode in ("diff", "upload"):
+        diff_idx = len(texts_to_scan)
         texts_to_scan.append(diff_patch)
 
     sanitized, findings = scan_outbound_payload(
@@ -828,6 +912,7 @@ def build_prompt_and_bundle(
         changed_files=changed_files,
         repo_root=git_snap["root"],
         redact=redact,
+        diff_text_index=diff_idx,
     )
     if findings and not redact:
         return "", None, findings, ""
@@ -897,7 +982,7 @@ def build_prompt_and_bundle(
 
 def parse_verdict(response_text: str) -> str:
     match = re.search(
-        r"\[VERDICT\]\s*:\s*(PASS_DONE|PASS_CONTINUE|NEEDS_REVISION|NEEDS_HUMAN_DECISION|PASS)\b",
+        r"(?m)^\s*(?:#{1,3}\s*|\*{1,2})?\[VERDICT\]\s*:\s*(PASS_DONE|PASS_CONTINUE|NEEDS_REVISION|NEEDS_HUMAN_DECISION|PASS)\b",
         response_text,
         re.IGNORECASE,
     )
@@ -1049,6 +1134,26 @@ def inspect_page_state(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[str, 
             for (const c of node.childNodes) walk(c);
             return;
           }}
+          if (tag === "table") {{
+            const rows = Array.from(node.querySelectorAll("tr"));
+            const mdRows = [];
+            let headerEmitted = false;
+            for (const tr of rows) {{
+              const cells = Array.from(tr.querySelectorAll("th, td")).map(c =>
+                (c.innerText || c.textContent || "").trim().replace(/\\s+/g, " ").replace(/\\|/g, "\\\\|")
+              );
+              if (cells.length === 0) continue;
+              mdRows.push("| " + cells.join(" | ") + " |");
+              if (!headerEmitted) {{
+                mdRows.push("| " + cells.map(() => "---").join(" | ") + " |");
+                headerEmitted = true;
+              }}
+            }}
+            if (mdRows.length > 0) {{
+              out.push("\\n" + mdRows.join("\\n") + "\\n");
+            }}
+            return;
+          }}
           const blockTags = new Set(["p", "div", "section", "article", "blockquote", "tr"]);
           if (blockTags.has(tag)) out.push("\\n");
           for (const c of node.childNodes) walk(c);
@@ -1083,6 +1188,7 @@ def inspect_page_state(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[str, 
       let responses = [];
       for (const sel of cfg.response_containers) {{
         const found = Array.from(document.querySelectorAll(sel))
+          .filter(el => !el.closest('user-query, [data-message-author-role="user"]'))
           .map(el => extractCleanMarkdown(el))
           .filter(Boolean);
         if (found.length > 0) {{
@@ -1332,7 +1438,7 @@ def upload_attachment_via_cdp(
 
 
 def submit_prompt(cdp: CDPSession, selectors: Dict[str, Any], prompt_text: str) -> None:
-    """Focus Quill/rich-textarea, inject multi-paragraph text in fast batches, and submit."""
+    """Focus Quill/rich-textarea, inject text atomically (execCommand) or via batched Input.insertText, and submit."""
     focus_js = f"""
     (() => {{
       const sels = {json.dumps(selectors["composer"])};
@@ -1356,34 +1462,86 @@ def submit_prompt(cdp: CDPSession, selectors: Dict[str, Any], prompt_text: str) 
     if not cdp.eval_js(focus_js):
         raise CDPError("Could not focus Gemini prompt editor")
 
-    # Batch lines into 20-line chunks per Input.insertText with Shift+Enter only between chunks
-    lines = prompt_text.split("\n")
-    chunk_size = 20
-    for idx in range(0, len(lines), chunk_size):
-        chunk_text = "\n".join(lines[idx : idx + chunk_size])
-        if chunk_text:
-            cdp.call("Input.insertText", {"text": chunk_text})
-        if idx + chunk_size < len(lines):
-            cdp.call(
-                "Input.dispatchKeyEvent",
-                {
-                    "type": "keyDown",
-                    "modifiers": 8,  # Shift+Enter separates chunks without premature submit
-                    "key": "Enter",
-                    "code": "Enter",
-                    "windowsVirtualKeyCode": 13,
-                },
-            )
-            cdp.call(
-                "Input.dispatchKeyEvent",
-                {
-                    "type": "keyUp",
-                    "modifiers": 8,
-                    "key": "Enter",
-                    "code": "Enter",
-                    "windowsVirtualKeyCode": 13,
-                },
-            )
+    exec_insert_js = f"""
+    (() => {{
+      const sels = {json.dumps(selectors["composer"])};
+      const text = {json.dumps(prompt_text)};
+      for (const sel of sels) {{
+        for (const el of document.querySelectorAll(sel)) {{
+          const rect = el.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0) {{
+            el.focus();
+            const ok = document.execCommand && document.execCommand("insertText", false, text);
+            if (!ok) return false;
+            const actualLen = (el.innerText || "").trim().length;
+            const expectedMin = Math.min(20, Math.floor(text.trim().length * 0.5));
+            return actualLen >= expectedMin;
+          }}
+        }}
+      }}
+      return false;
+    }})()
+    """
+    injected_atomically = False
+    try:
+        injected_atomically = bool(cdp.eval_js(exec_insert_js))
+    except CDPError:
+        injected_atomically = False
+
+    if not injected_atomically:
+        lines = prompt_text.split("\n")
+        if len(lines) <= 60:
+            for idx, line in enumerate(lines):
+                if line:
+                    cdp.call("Input.insertText", {"text": line})
+                if idx < len(lines) - 1:
+                    cdp.call(
+                        "Input.dispatchKeyEvent",
+                        {
+                            "type": "keyDown",
+                            "modifiers": 8,
+                            "key": "Enter",
+                            "code": "Enter",
+                            "windowsVirtualKeyCode": 13,
+                        },
+                    )
+                    cdp.call(
+                        "Input.dispatchKeyEvent",
+                        {
+                            "type": "keyUp",
+                            "modifiers": 8,
+                            "key": "Enter",
+                            "code": "Enter",
+                            "windowsVirtualKeyCode": 13,
+                        },
+                    )
+        else:
+            chunk_size = 20
+            for idx in range(0, len(lines), chunk_size):
+                chunk_text = "\n".join(lines[idx : idx + chunk_size])
+                if chunk_text:
+                    cdp.call("Input.insertText", {"text": chunk_text})
+                if idx + chunk_size < len(lines):
+                    cdp.call(
+                        "Input.dispatchKeyEvent",
+                        {
+                            "type": "keyDown",
+                            "modifiers": 8,
+                            "key": "Enter",
+                            "code": "Enter",
+                            "windowsVirtualKeyCode": 13,
+                        },
+                    )
+                    cdp.call(
+                        "Input.dispatchKeyEvent",
+                        {
+                            "type": "keyUp",
+                            "modifiers": 8,
+                            "key": "Enter",
+                            "code": "Enter",
+                            "windowsVirtualKeyCode": 13,
+                        },
+                    )
     time.sleep(0.4)
 
     click_send_js = f"""
@@ -1483,6 +1641,7 @@ def safe_slug(session_key: str) -> str:
 def write_decision_brief(
     log_dir: Path,
     *,
+    work_dir: Path,
     session_key: str,
     round_num: int,
     verdict: str,
@@ -1491,13 +1650,14 @@ def write_decision_brief(
 ) -> Path:
     log_dir.mkdir(parents=True, exist_ok=True)
     brief_path = log_dir / "decision-brief.md"
+    script_abs = str(Path(__file__).resolve())
     content = (
         f"# Orbit Decision Brief (`{session_key}`)\n\n"
         f"- **Status**: `{verdict}` (Round {round_num})\n"
         f"- **Gemini Web Thread**: {thread_url}\n"
         f"- **Resume Command**:\n"
         f"  ```bash\n"
-        f"  python3 skills/orbit/scripts/orbit.py --session \"{session_key}\" --decision \"<Your ruling here>\" --summary \"Resuming after human decision\"\n"
+        f"  python3 \"{script_abs}\" --cwd \"{work_dir}\" --session \"{session_key}\" --decision \"<Your ruling here>\" --summary \"Resuming after human decision\"\n"
         f"  ```\n\n"
         f"## Gemini Co-Pilot Analysis\n\n{reply_text}\n"
     )
@@ -1510,6 +1670,7 @@ def handle_auto_toggle(args: argparse.Namespace, data_dir: Path) -> int:
     cwd = (args.cwd or Path.cwd()).resolve()
     git_snap = collect_git_snapshot(cwd)
     session_key = resolve_session_key(args.session, cwd, git_snap["repo_name"], git_snap["branch"], data_dir)
+    effective_preset = args.preset or "autopilot"
 
     action = args.auto_action
     if action == "on":
@@ -1519,7 +1680,7 @@ def handle_auto_toggle(args: argparse.Namespace, data_dir: Path) -> int:
                 "enabled": True,
                 "workspace": str(git_snap["root"]),
                 "mode": args.mode,
-                "preset": args.preset,
+                "preset": effective_preset,
                 "lang": args.lang,
                 "consecutive_hook_nudges": 0,
             },
@@ -1531,7 +1692,7 @@ def handle_auto_toggle(args: argparse.Namespace, data_dir: Path) -> int:
                 "enabled": True,
                 "session_key": session_key,
                 "mode": args.mode,
-                "preset": args.preset,
+                "preset": effective_preset,
                 "lang": args.lang,
             },
         )
@@ -1575,8 +1736,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--preset",
         choices=["code-review", "plan-grill", "research-audit", "autopilot"],
-        default="code-review",
-        help="Prompt role preset (default: code-review)",
+        default=None,
+        help="Prompt role preset (defaults to 'autopilot' for `auto on`, 'code-review' for one-shot)",
     )
     parser.add_argument("--lang", choices=["zh", "en"], default="zh", help="Prompt template language (default: zh)")
     parser.add_argument("--repo", help="Override repository HTTPS URL (used with --context github)")
@@ -1586,8 +1747,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--summary-file", type=Path, help="Read summary text from file")
     parser.add_argument("--decision", help="Authoritative human decision to resume a paused NEEDS_HUMAN_DECISION thread")
     parser.add_argument("--max-rounds", type=int, default=8, help="Safety max rounds before halting (default: 8)")
-    parser.add_argument("--redact", action="store_true", help="Redact detected secrets instead of blocking with exit 15")
+    parser.add_argument("--redact", action="store_true", help="Strip sensitive file diffs and redact inline secrets instead of blocking")
     parser.add_argument("--force", action="store_true", help="Bypass duplicate (commit, diff_hash) anti-spin guard")
+    parser.add_argument("--rebuttal", action="store_true", help="Submit counter-evidence without modifying files (bypasses anti-spin guard)")
     parser.add_argument("--dry-run", action="store_true", help="Run secret scan and print full outgoing prompt without touching Chrome")
     parser.add_argument("--no-format-retry", action="store_true", help="Disable 1x automatic retry when [VERDICT] tag is missing")
     parser.add_argument("--no-github-mention", action="store_true", help="Omit @GitHub prefix in --context github mode")
@@ -1621,10 +1783,12 @@ def verdict_to_exit_code(verdict: str) -> int:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    _ensure_utf8_stdio()
     args = build_arg_parser().parse_args(argv)
     data_dir: Path = args.data_dir
     store = LockedJsonStore(data_dir / "sessions.json")
     selectors = load_selectors()
+    effective_preset = args.preset or "code-review"
 
     if args.auto_cmd == "auto":
         if not args.auto_action:
@@ -1700,6 +1864,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             if current_round >= args.max_rounds and not args.decision:
                 brief = write_decision_brief(
                     log_dir,
+                    work_dir=work_dir,
                     session_key=session_key,
                     round_num=current_round,
                     verdict="MAX_ROUNDS",
@@ -1718,6 +1883,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             if (
                 not args.force
+                and not args.rebuttal
                 and not args.decision
                 and not args.dry_run
                 and existing.get("last_fingerprint") == git_snap["fingerprint"]
@@ -1725,7 +1891,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ):
                 print(
                     f"[ANTI_SPIN]: Workspace fingerprint ({git_snap['fingerprint']}) is unchanged since round {current_round}. "
-                    "Apply code/test updates first, pass --decision, or pass --force to re-audit explicitly."
+                    "Apply code/test updates first, or pass --rebuttal / --decision / --force."
                 )
                 return EXIT_NO_CHANGES
 
@@ -1746,7 +1912,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             next_round = current_round + 1
             prompt_text, bundle_path, security_findings, clean_diff = build_prompt_and_bundle(
                 lang=args.lang,
-                preset=args.preset,
+                preset=effective_preset,
                 round_num=next_round,
                 context_mode=args.context,
                 git_snap=git_snap,
@@ -1760,7 +1926,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print("[SECRET_SCAN_BLOCKED]: Outbound review blocked by sensitive content check:", file=sys.stderr)
                 for item in security_findings:
                     print(f"  - {item}", file=sys.stderr)
-                print("Remove secrets, add false-positive globs, or pass --redact to mask matches.", file=sys.stderr)
+                print(
+                    "Remove/exclude sensitive files or secrets, or pass --redact to strip sensitive file diffs and mask inline secrets.",
+                    file=sys.stderr,
+                )
                 return EXIT_SECRET_BLOCKED
 
             if args.dry_run:
@@ -1804,7 +1973,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 baseline_last = ""
             else:
                 if is_new_thread:
-                    switch_gemini_mode(cdp, selectors, args.mode)
+                    if switch_gemini_mode(cdp, selectors, args.mode):
+                        pre_state = inspect_page_state(cdp, selectors)
+                        baseline_count = int(pre_state.get("responseCount", 0))
+                        baseline_last = str(pre_state.get("lastResponse") or "")
                 active_model = str(pre_state.get("activeModel") or "")
                 if args.expect_model and active_model and args.expect_model.lower() not in active_model.lower():
                     print(
@@ -1832,7 +2004,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     session_key,
                     {
                         "mode": args.mode,
-                        "preset": args.preset,
+                        "preset": effective_preset,
                         "tab_id": target.get("id"),
                         "thread_url": live_href,
                         "round": next_round,
@@ -1911,7 +2083,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             session_key,
             {
                 "mode": args.mode,
-                "preset": args.preset,
+                "preset": effective_preset,
                 "tab_id": target.get("id"),
                 "thread_url": effective_thread_url,
                 "round": next_round,
@@ -1929,6 +2101,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if verdict == "NEEDS_HUMAN_DECISION":
             brief = write_decision_brief(
                 log_dir,
+                work_dir=work_dir,
                 session_key=session_key,
                 round_num=next_round,
                 verdict=verdict,

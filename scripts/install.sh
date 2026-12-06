@@ -101,7 +101,7 @@ fi
 if [[ -n "${ATTACH_REPO}" ]]; then
   REPO_ABS="$(cd "${ATTACH_REPO}" && pwd)"
   if EXCLUDE_REL="$(git -C "${REPO_ABS}" rev-parse --git-path info/exclude 2>/dev/null)"; then
-    if [[ "${EXCLUDE_REL}" = /* ]]; then
+    if [[ "${EXCLUDE_REL}" = /* || "${EXCLUDE_REL}" =~ ^[A-Za-z]:[/\\] ]]; then
       EXCLUDE_FILE="${EXCLUDE_REL}"
     else
       EXCLUDE_FILE="${REPO_ABS}/${EXCLUDE_REL}"

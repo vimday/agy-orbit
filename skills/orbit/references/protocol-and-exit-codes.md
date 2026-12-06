@@ -12,7 +12,7 @@
 | `12` | `EXIT_NEEDS_USER_ACTION` | Browser confirmation card | Ask human to click allow in Reviewer Chrome, then `--collect-only` |
 | `13` | `EXIT_VERDICT_UNKNOWN` | Missing verdict after 1x retry or web quota/error banner | Halt safely (never false-pass); inspect stderr / tab |
 | `15` | `EXIT_SECRET_BLOCKED` | Secret regex or `.orbitignore` match | Strip sensitive material or run `--dry-run` / `--redact` |
-| `16` | `EXIT_NO_CHANGES` | Duplicate `(commit, diff_hash)` | Prevent empty spin; edit files first or pass `--force` |
+| `16` | `EXIT_NO_CHANGES` | Duplicate `(commit, diff_hash)` | Prevent empty spin; edit files first, or pass `--rebuttal` / `--force` |
 | `2` | `EXIT_CDP_ERROR` | CDP / sign-in error | Run `python3 scripts/orbit.py --doctor` |
 
 ## Local Audit Trail Layout

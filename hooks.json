@@ -4,14 +4,14 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "python3 ./scripts/orbit_hook.py",
+        "command": "python3 -V >/dev/null 2>&1 && python3 ./scripts/orbit_hook.py || python ./scripts/orbit_hook.py",
         "timeout": 10
       }
     ],
     "Stop": [
       {
         "type": "command",
-        "command": "python3 ./scripts/orbit_hook.py",
+        "command": "python3 -V >/dev/null 2>&1 && python3 ./scripts/orbit_hook.py || python ./scripts/orbit_hook.py",
         "timeout": 15
       }
     ]

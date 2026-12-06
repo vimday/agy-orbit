@@ -168,6 +168,12 @@ def handle_stop(payload: Dict[str, Any], base_dir: Path, orbit_mod: Any) -> Dict
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     try:
         raw = sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}
