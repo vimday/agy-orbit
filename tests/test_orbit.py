@@ -67,6 +67,10 @@ class MockCDPServer:
         self._import_buf: List[str] = []
         self.imported_repo_urls: List[str] = []
         self._repo_attached: bool = False
+        self.import_input_hydrate_after: int = 0
+        self._import_input_polls: int = 0
+        self.import_dialog_error: str = ""
+        self.import_dialog_closed_count: int = 0
         self.preserved_existing_flags: List[bool] = []
         self.hydrate_after: int = 0
         self._state_polls: int = 0
@@ -331,16 +335,33 @@ class MockCDPServer:
                 "approvalPrompt": self.approval_keyword,
                 "errorBanner": self.error_banner,
             }
-        if "dialogOpen" in expr:
-            return {"dialogOpen": self._import_dialog_open, "attached": self._repo_attached}
-        if "inp.select()" in expr:
-            if not self.github_import_enabled:
-                return False
-            self._import_input_focused = True
+        if "取消代码导入" in expr:
+            self._import_dialog_open = False
+            self._import_input_focused = False
+            self.import_dialog_closed_count += 1
             return True
+        if "dialogOpen" in expr:
+            return {
+                "dialogOpen": self._import_dialog_open,
+                "attached": self._repo_attached,
+                "dialogError": self.import_dialog_error,
+            }
+        if "HTMLInputElement.prototype" in expr:
+            self._import_input_polls += 1
+            if not self.github_import_enabled or self._import_input_polls <= self.import_input_hydrate_after:
+                return ""
+            m_url = re.search(r"const url = (.*?);", expr)
+            url_val = str(json.loads(m_url.group(1))) if m_url else ""
+            self._import_buf = [url_val] if url_val else []
+            self._import_input_focused = True
+            return "set"
         if "kws.includes(t)" in expr:
             if not self._import_dialog_open:
                 return False
+            if self.import_dialog_error:
+                self._import_input_focused = False
+                self._import_buf.clear()
+                return True
             self._import_dialog_open = False
             self._import_input_focused = False
             self.imported_repo_urls.append("".join(self._import_buf))
@@ -1037,6 +1058,67 @@ class OrbitTests(unittest.TestCase):
         self.assertIn("[GITHUB_IMPORT_WARNING]", err_warn.getvalue())
         self.assertEqual(self.server.preserved_existing_flags[-1], False)
 
+    def test_import_code_delayed_dialog_and_clean_close_on_failure(self) -> None:
+        ws = Path(self.tmpdir.name) / "gh-delay-ws"
+        ws.mkdir()
+        self.server.github_import_enabled = True
+        self.server.import_input_hydrate_after = 2
+        self.server.active_model = "Neon"
+        self.server.reply_queue.append("Delayed import OK.")
+
+        rc = orbit.main(
+            [
+                *self._base_args("conv:gh-delay"),
+                "--cwd",
+                str(ws),
+                "--mode",
+                "task",
+                "--model",
+                "Neon",
+                "--context",
+                "github",
+                "--repo",
+                "https://github.com/vimday/agy-orbit",
+                "--branch",
+                "main",
+                "-m",
+                "Wait for delayed dialog input.",
+            ]
+        )
+        self.assertEqual(rc, orbit.EXIT_OK)
+        self.assertEqual(self.server.imported_repo_urls, ["https://github.com/vimday/agy-orbit/tree/main"])
+
+        # Dialog validation error closes modal via Cancel button before fallback
+        self.server.import_input_hydrate_after = 0
+        self.server._repo_attached = False
+        self.server.import_dialog_error = "Repository access denied"
+        self.server.reply_queue.append("Clean error close OK.")
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc2 = orbit.main(
+                [
+                    *self._base_args("conv:gh-err-close"),
+                    "--cwd",
+                    str(ws),
+                    "--mode",
+                    "task",
+                    "--model",
+                    "Neon",
+                    "--context",
+                    "github",
+                    "--repo",
+                    "https://github.com/AlephTX/private-repo",
+                    "--branch",
+                    "main",
+                    "-m",
+                    "Handle import dialog error.",
+                ]
+            )
+        self.assertEqual(rc2, orbit.EXIT_OK)
+        self.assertIn("[GITHUB_IMPORT_WARNING]", err_buf.getvalue())
+        self.assertGreaterEqual(self.server.import_dialog_closed_count, 1)
+        self.assertFalse(self.server._import_dialog_open)
+
     def test_live_dom_calibration_selectors_and_privacy_filters(self) -> None:
         self.assertIn("对话", orbit.DEFAULT_SELECTORS["chat_toggle_keywords"])
         src = (REPO_ROOT / "skills" / "orbit" / "scripts" / "orbit_lib" / "browser.py").read_text(
@@ -1048,7 +1130,7 @@ class OrbitTests(unittest.TestCase):
     def test_plugin_manifest_and_skill_md_strict_compliance(self) -> None:
         manifest = json.loads(PLUGIN_JSON.read_text(encoding="utf-8"))
         self.assertEqual(manifest["name"], "orbit")
-        self.assertEqual(manifest["version"], "2.1.0")
+        self.assertEqual(manifest["version"], "2.1.1")
         self.assertFalse(manifest["name"].startswith(("antigravity", "gemini", "claude", "cursor")))
         self.assertFalse(
             manifest["displayName"].lower().startswith(("antigravity", "gemini", "claude", "cursor"))

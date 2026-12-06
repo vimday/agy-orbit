@@ -580,6 +580,43 @@ def switch_thinking_level(
     return True, picked
 
 
+def _close_import_dialog(cdp: CDPSession, selectors: Dict[str, Any]) -> None:
+    close_js = """
+    (() => {
+      const btnSels = [
+        'button[aria-label*="取消代码导入"]',
+        'button[aria-label*="Cancel code import" i]',
+        '.cdk-overlay-pane button[aria-label*="取消"]',
+        '[role="dialog"] button[aria-label*="cancel" i]',
+        '[role="dialog"] button[aria-label*="close" i]',
+        '.cdk-overlay-pane button[aria-label*="close" i]'
+      ];
+      for (const sel of btnSels) {
+        for (const b of document.querySelectorAll(sel)) {
+          const r = b.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) { b.click(); return true; }
+        }
+      }
+      return false;
+    })()
+    """
+    cdp.eval_js(close_js)
+    time.sleep(0.2)
+    still_open_js = f"""
+    (() => {{
+      for (const sel of {json.dumps(selectors.get("import_code_inputs", []))}) {{
+        for (const inp of document.querySelectorAll(sel)) {{
+          const r = inp.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) return true;
+        }}
+      }}
+      return false;
+    }})()
+    """
+    if cdp.eval_js(still_open_js):
+        _dismiss_overlay(cdp)
+
+
 def import_github_repo_via_cdp(
     cdp: CDPSession,
     selectors: Dict[str, Any],
@@ -631,28 +668,47 @@ def import_github_repo_via_cdp(
             _dismiss_overlay(cdp)
             return False
 
-    time.sleep(0.7)
-    focus_inp_js = f"""
+    set_input_js = f"""
     (() => {{
-      for (const sel of {json.dumps(selectors.get("import_code_inputs", []))}) {{
+      const sels = {json.dumps(selectors.get("import_code_inputs", []))};
+      const url = {json.dumps(target_url)};
+      for (const sel of sels) {{
         for (const inp of document.querySelectorAll(sel)) {{
           const r = inp.getBoundingClientRect();
           if (r.width > 0 && r.height > 0) {{
             inp.focus();
-            inp.select();
-            return true;
+            const desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value");
+            if (desc && desc.set) {{
+              desc.set.call(inp, url);
+            }} else {{
+              inp.value = url;
+            }}
+            inp.dispatchEvent(new Event("input", {{ bubbles: true }}));
+            inp.dispatchEvent(new Event("change", {{ bubbles: true }}));
+            return (inp.value || "").trim() === url ? "set" : "focused";
           }}
         }}
       }}
-      return false;
+      return "";
     }})()
     """
-    if not cdp.eval_js(focus_inp_js):
-        _dismiss_overlay(cdp)
+    input_deadline = time.monotonic() + 5.0
+    input_status = ""
+    while True:
+        input_status = str(cdp.eval_js(set_input_js) or "")
+        if input_status:
+            break
+        if time.monotonic() >= input_deadline:
+            break
+        time.sleep(0.25)
+
+    if not input_status:
+        _close_import_dialog(cdp, selectors)
         return False
 
-    cdp.call("Input.insertText", {"text": target_url})
-    time.sleep(0.4)
+    if input_status == "focused":
+        cdp.call("Input.insertText", {"text": target_url})
+    time.sleep(0.5)
 
     confirm_kws = selectors.get("import_confirm_keywords", ["导入", "Import"])
     confirm_js = f"""
@@ -670,7 +726,7 @@ def import_github_repo_via_cdp(
     }})()
     """
     if not cdp.eval_js(confirm_js):
-        _dismiss_overlay(cdp)
+        _close_import_dialog(cdp, selectors)
         return False
 
     poll_js = f"""
@@ -683,6 +739,10 @@ def import_github_repo_via_cdp(
         }}
         if (dialogOpen) break;
       }}
+      const errEl = Array.from(
+        document.querySelectorAll('.cdk-overlay-pane mat-error, [role="dialog"] mat-error, [role="dialog"] [role="alert"], .cdk-overlay-pane [role="alert"], .cdk-overlay-pane .error-message')
+      ).find(isVis);
+      const dialogError = errEl ? (errEl.innerText || "").trim() : "";
       const slug = {json.dumps(repo_slug.lower())};
       const name = {json.dumps(repo_name.lower())};
       const area = document.querySelector("input-area-v2, .input-area-container, fieldset");
@@ -692,6 +752,7 @@ def import_github_repo_via_cdp(
       return {{
         dialogOpen,
         attached: hasChip || areaText.includes(slug) || areaText.includes(name),
+        dialogError,
       }};
     }})()
     """
@@ -699,12 +760,16 @@ def import_github_repo_via_cdp(
     while time.monotonic() < deadline:
         time.sleep(0.5)
         st = cdp.eval_js(poll_js)
-        if isinstance(st, dict) and (not st.get("dialogOpen")) and st.get("attached"):
-            time.sleep(0.3)
-            _dismiss_overlay(cdp)
-            return True
+        if isinstance(st, dict):
+            if st.get("dialogOpen") and st.get("dialogError"):
+                _close_import_dialog(cdp, selectors)
+                return False
+            if (not st.get("dialogOpen")) and st.get("attached"):
+                time.sleep(0.3)
+                _dismiss_overlay(cdp)
+                return True
 
-    _dismiss_overlay(cdp)
+    _close_import_dialog(cdp, selectors)
     return False
 
 
