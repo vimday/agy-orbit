@@ -168,7 +168,7 @@ DEFAULT_SELECTORS: Dict[str, Any] = {
         'button[aria-label*="模型"]',
     ],
     "task_toggle_keywords": ["Task", "Tasks", "任务", "タスク"],
-    "chat_toggle_keywords": ["Chat", "聊天", "チャット"],
+    "chat_toggle_keywords": ["Chat", "对话", "對話", "聊天", "チャット"],
     "approval_keywords": [
         "Allow once",
         "Always allow",
@@ -982,7 +982,7 @@ def build_prompt_and_bundle(
 
 def parse_verdict(response_text: str) -> str:
     match = re.search(
-        r"(?m)^\s*(?:#{1,3}\s*|\*{1,2})?\[VERDICT\]\s*:\s*(PASS_DONE|PASS_CONTINUE|NEEDS_REVISION|NEEDS_HUMAN_DECISION|PASS)\b",
+        r"(?m)^\s*(?:#{1,3}\s+)?(?:\*\*|`)?\[VERDICT\]\s*:\s*(PASS_DONE|PASS_CONTINUE|NEEDS_REVISION|NEEDS_HUMAN_DECISION|PASS)\b",
         response_text,
         re.IGNORECASE,
     )
@@ -1155,7 +1155,9 @@ def inspect_page_state(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[str, 
             return;
           }}
           const blockTags = new Set(["p", "div", "section", "article", "blockquote", "tr"]);
-          if (blockTags.has(tag)) out.push("\\n");
+          const skipLeadingNewline = tag === "p" && node.parentNode && node.parentNode.tagName &&
+            node.parentNode.tagName.toLowerCase() === "li";
+          if (blockTags.has(tag) && !skipLeadingNewline) out.push("\\n");
           for (const c of node.childNodes) walk(c);
           if (blockTags.has(tag)) out.push("\\n");
         }};
@@ -1166,7 +1168,15 @@ def inspect_page_state(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[str, 
 
       const href = location.href;
       const bodyText = document.body ? document.body.innerText : "";
+      const hasSignInBtn = Array.from(
+        document.querySelectorAll("button, a[role='button'], a[href*='ServiceLogin']")
+      ).some(el => {{
+        if (!isVisible(el)) return false;
+        const txt = (el.innerText || "").trim();
+        return /^(Sign in|登录|登入|ログイン)$/i.test(txt);
+      }});
       const signedOut = href.includes("accounts.google.com") ||
+        hasSignInBtn ||
         /Sign in to continue|登录以继续|ログインして続行/.test(bodyText.slice(0, 1500));
 
       const composer = pickVisible(cfg.composer);
@@ -1269,6 +1279,7 @@ def inspect_dom_diagnostics(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[
       }}
       const visibleButtons = Array.from(document.querySelectorAll("button"))
         .filter(b => b.getBoundingClientRect().width > 0)
+        .filter(b => !b.closest('bard-sidenav, side-navigation-content, [role="navigation"], nav, aside'))
         .slice(0, 25)
         .map(b => ({{
           className: (b.className || "").toString().slice(0, 60),

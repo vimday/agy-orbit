@@ -895,8 +895,16 @@ class OrbitTests(unittest.TestCase):
             "UNKNOWN",
         )
         self.assertEqual(
+            orbit.parse_verdict("* `[VERDICT]: PASS_DONE` — asterisk bullet item\nNo actual header."),
+            "UNKNOWN",
+        )
+        self.assertEqual(
             orbit.parse_verdict("The contract requires [VERDICT]: PASS_DONE on line 1."),
             "UNKNOWN",
+        )
+        self.assertEqual(
+            orbit.parse_verdict("`[VERDICT]: NEEDS_REVISION`\n\n## 1. 审阅建议\nBug."),
+            "NEEDS_REVISION",
         )
         self.assertEqual(
             orbit.parse_verdict("[VERDICT]: NEEDS_REVISION\n\n## 1. Review Findings\nBug."),
@@ -910,6 +918,12 @@ class OrbitTests(unittest.TestCase):
             orbit.parse_verdict("## [VERDICT]: NEEDS_HUMAN_DECISION\n\nChoose."),
             "NEEDS_HUMAN_DECISION",
         )
+
+    def test_live_dom_calibration_selectors_and_privacy_filters(self) -> None:
+        self.assertIn("对话", orbit.DEFAULT_SELECTORS["chat_toggle_keywords"])
+        src = (REPO_ROOT / "skills" / "orbit" / "scripts" / "orbit.py").read_text(encoding="utf-8")
+        self.assertIn("hasSignInBtn", src)
+        self.assertIn("bard-sidenav", src)
 
     def test_auto_on_defaults_to_autopilot_preset_and_rebuttal_bypasses_anti_spin(self) -> None:
         ws = Path(self.tmpdir.name) / "rebuttal-ws"
