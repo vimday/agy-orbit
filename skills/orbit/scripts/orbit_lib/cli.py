@@ -1,0 +1,500 @@
+"""CLI argument parsing, subcommand routing, and CDP message exchange for Orbit."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from . import browser
+from .cdp import CDPError, CDPSession, ensure_reviewer_browser, extract_thread_id, open_or_reuse_tab
+from .config import load_config, load_selectors, save_config
+from .constants import (
+    EXIT_ERROR,
+    EXIT_OK,
+    EXIT_SECRET_BLOCKED,
+    GEMINI_APP_URL,
+    VALID_CONTEXTS,
+    VALID_MODES,
+)
+from .git_context import collect_git_snapshot, normalize_github_url
+from .payload import build_payload
+from .store import LockedJsonStore, resolve_session_key, safe_slug
+
+
+def ensure_utf8_stdio() -> None:
+    """Reconfigure stdout/stderr to UTF-8 on Windows cp1252 consoles."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            with contextlib.suppress(Exception):
+                reconfigure(encoding="utf-8", errors="replace")
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Construct Orbit CLI argument parser."""
+    parser = argparse.ArgumentParser(
+        description="Orbit: 1-to-1 Antigravity <-> Gemini Web (Task/Chat) CDP transport primitive."
+    )
+    parser.add_argument(
+        "command",
+        nargs="?",
+        choices=["config"],
+        help="Optional subcommand: 'config' (show|set)",
+    )
+    parser.add_argument(
+        "action",
+        nargs="?",
+        choices=["show", "set"],
+        help="Subcommand action for 'config': show|set",
+    )
+    parser.add_argument(
+        "--scope",
+        choices=["global", "workspace"],
+        default="global",
+        help="Target scope for `config set` (default: global ~/.config/agy-orbit/config.json)",
+    )
+    parser.add_argument(
+        "--session",
+        help="Explicit 1-to-1 session key (defaults to env conversationId or <repo>:<branch>)",
+    )
+    parser.add_argument("--mode", choices=list(VALID_MODES), default=None, help="Gemini Web mode")
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Target Gemini Web model to auto-select (e.g., Neon, Carbon, or 'auto')",
+    )
+    parser.add_argument(
+        "--thinking",
+        default=None,
+        help="Thinking/reasoning effort level (auto, off, low, medium, high, deep, or custom label)",
+    )
+    parser.add_argument(
+        "--context",
+        choices=list(VALID_CONTEXTS),
+        default=None,
+        help="Context delivery mode (auto, diff, upload, github, none)",
+    )
+    parser.add_argument("--repo", help="Override repository HTTPS URL (used with --context github)")
+    parser.add_argument("--branch", help="Override Git branch name")
+    parser.add_argument("--commit", help="Override commit SHA")
+    parser.add_argument(
+        "-m",
+        "--message",
+        "--summary",
+        dest="message",
+        help="Message text to send to Gemini Web (reads stdin if omitted)",
+    )
+    parser.add_argument(
+        "--message-file",
+        "--summary-file",
+        dest="message_file",
+        type=Path,
+        help="Read outgoing message text from file",
+    )
+    parser.add_argument(
+        "--redact",
+        action="store_true",
+        help="Strip sensitive file diffs and mask inline secrets instead of blocking",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run secret scan and print full outgoing prompt without touching Chrome",
+    )
+    parser.add_argument(
+        "--no-github-mention",
+        action="store_true",
+        help="Omit @GitHub prefix in --context github mode",
+    )
+    parser.add_argument(
+        "--no-auto-launch",
+        action="store_true",
+        help="Do not auto-launch Chrome if CDP port is closed",
+    )
+    parser.add_argument(
+        "--collect-only",
+        action="store_true",
+        help="Collect latest reply from bound tab after manual browser confirmation",
+    )
+    parser.add_argument(
+        "--reset-session",
+        action="store_true",
+        help="Clear stored binding & round counter for --session",
+    )
+    parser.add_argument(
+        "--list-sessions",
+        action="store_true",
+        help="Print all bound 1-to-1 sessions as JSON and exit",
+    )
+    parser.add_argument(
+        "--inspect-dom",
+        action="store_true",
+        help="Output redacted DOM selector diagnostics for the active Gemini tab",
+    )
+    parser.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Verify Chrome CDP connectivity (proxy-bypassed) & Gemini Web sign-in",
+    )
+    parser.add_argument("--port", type=int, default=None, help="Chrome remote debugging port")
+    parser.add_argument("--profile-dir", type=Path, default=None, help="Isolated Chrome user-data-dir")
+    parser.add_argument("--data-dir", type=Path, default=None, help="Persistent Orbit logs/state dir")
+    parser.add_argument("--cwd", type=Path, default=None, help="Target workspace directory")
+    parser.add_argument(
+        "--expect-model",
+        default=None,
+        help="Warn on stderr if active Gemini web model does not match this substring",
+    )
+    parser.add_argument("--timeout", type=float, default=None, help="Max wait seconds for Gemini response")
+    return parser
+
+
+def _cli_overrides(args: argparse.Namespace) -> Dict[str, Any]:
+    return {
+        "mode": args.mode,
+        "model": args.model,
+        "thinking": args.thinking,
+        "context": args.context,
+        "timeout": args.timeout,
+        "port": args.port,
+        "profile_dir": args.profile_dir,
+        "data_dir": args.data_dir,
+        "expect_model": args.expect_model,
+    }
+
+
+def _handle_config_command(args: argparse.Namespace, work_dir: Path) -> int:
+    action = args.action or "show"
+    if action == "set":
+        updates = {k: v for k, v in _cli_overrides(args).items() if v is not None}
+        if not updates:
+            raise CDPError(
+                "No configuration keys provided for `config set`. "
+                "Pass --mode, --model, --thinking, --context, --timeout, --port, etc."
+            )
+        saved_path = save_config(updates, scope=args.scope, work_dir=work_dir)
+        resolved = load_config(work_dir)
+        print(f"[ORBIT_CONFIG]: Saved {args.scope} config to {saved_path}")
+        print(json.dumps(resolved.to_display_dict(), indent=2, ensure_ascii=False))
+        return EXIT_OK
+
+    resolved = load_config(work_dir, _cli_overrides(args))
+    print(json.dumps(resolved.to_display_dict(), indent=2, ensure_ascii=False))
+    return EXIT_OK
+
+
+def _resolve_message_text(args: argparse.Namespace) -> str:
+    if args.message_file:
+        text = str(args.message_file.read_text(encoding="utf-8"))
+    elif args.message is not None:
+        text = str(args.message)
+    elif not sys.stdin.isatty():
+        text = sys.stdin.read()
+    else:
+        raise CDPError("Missing message: pass -m/--message, --message-file, or pipe via stdin.")
+
+    if not text.strip():
+        raise CDPError("Message text cannot be empty.")
+    return text
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """Execute Orbit CLI command and return exit code (0=ok, 2=error, 15=secret blocked)."""
+    ensure_utf8_stdio()
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    work_dir = (args.cwd or Path.cwd()).resolve()
+
+    if args.command == "config":
+        try:
+            return _handle_config_command(args, work_dir)
+        except CDPError as exc:
+            print(f"[CONFIG_ERROR]: {exc}", file=sys.stderr)
+            return EXIT_ERROR
+
+    cfg = load_config(work_dir, _cli_overrides(args))
+    store = LockedJsonStore(cfg.data_dir / "sessions.json")
+    selectors = load_selectors()
+
+    if args.list_sessions:
+        print(json.dumps(store.list_all(), indent=2, ensure_ascii=False))
+        return EXIT_OK
+
+    git_snap = collect_git_snapshot(work_dir)
+    if args.repo is not None:
+        git_snap["repo_url"] = normalize_github_url(args.repo)
+    if args.branch:
+        git_snap["branch"] = args.branch
+    if args.commit:
+        git_snap["commit"] = args.commit
+        git_snap["fingerprint"] = f"{args.commit}:{git_snap.get('diff_hash', 'manual')}"
+
+    session_key = resolve_session_key(args.session, git_snap["repo_name"], git_snap["branch"])
+    log_dir = cfg.data_dir / "logs" / safe_slug(session_key)
+
+    if args.reset_session:
+        removed = store.delete(session_key)
+        print(f"Session '{session_key}' reset (existed={removed}).")
+        if not (args.message or args.message_file or not sys.stdin.isatty()):
+            return EXIT_OK
+
+    try:
+        if args.doctor or args.inspect_dom:
+            info = ensure_reviewer_browser(cfg.port, cfg.profile_dir, auto_launch=not args.no_auto_launch)
+            target, _, _ = open_or_reuse_tab(cfg.port, None, reuse_any_gemini=True)
+            ws_url = target.get("webSocketDebuggerUrl")
+            if not isinstance(ws_url, str) or not ws_url:
+                raise CDPError("No webSocketDebuggerUrl on target page")
+            with CDPSession(ws_url) as cdp:
+                cdp.call("Page.enable")
+                if args.inspect_dom:
+                    diag = browser.inspect_dom_diagnostics(cdp, selectors)
+                    print(json.dumps(diag, indent=2, ensure_ascii=False))
+                    return EXIT_OK
+                state = browser.wait_for_composer(cdp, selectors, timeout=20.0)
+                active_model = str(state.get("activeModel") or "unknown")
+                print(
+                    f"[1/2] Connected to {info.get('Browser', 'Chromium')} "
+                    f"on 127.0.0.1:{cfg.port} (proxy bypassed)"
+                )
+                print(
+                    f"[2/2] Composer ready at {state.get('href')} "
+                    f"(signed in: OK, active_model={active_model}, "
+                    f"configured={{mode={cfg.mode}, model={cfg.model}, thinking={cfg.thinking}}})"
+                )
+                expected_m = cfg.expect_model or (
+                    cfg.model if cfg.model.lower() not in ("auto", "default", "none") else ""
+                )
+                if (
+                    expected_m
+                    and active_model != "unknown"
+                    and expected_m.lower() not in active_model.lower()
+                ):
+                    print(
+                        f"[MODEL_WARNING]: Active Gemini web model '{active_model}' "
+                        f"does not match configured target '{expected_m}'.",
+                        file=sys.stderr,
+                    )
+            return EXIT_OK
+
+        existing = store.get(session_key) or {}
+        current_round = int(existing.get("round", 0))
+
+        prompt_text = ""
+        clean_diff = ""
+        bundle_path: Optional[Path] = None
+
+        if not args.collect_only:
+            message_text = _resolve_message_text(args)
+            next_round = current_round + 1
+            prompt_text, bundle_path, security_findings, clean_diff = build_payload(
+                round_num=next_round,
+                context_mode=cfg.context,
+                git_snap=git_snap,
+                message=message_text,
+                mention_github=not args.no_github_mention,
+                log_dir=log_dir,
+                redact=args.redact,
+            )
+            if security_findings and not args.redact:
+                print(
+                    "[SECRET_SCAN_BLOCKED]: Outbound payload blocked by sensitive content check:",
+                    file=sys.stderr,
+                )
+                for item in security_findings:
+                    print(f"  - {item}", file=sys.stderr)
+                print(
+                    "Remove/exclude sensitive files or secrets, "
+                    "or pass --redact to strip sensitive file diffs and mask inline secrets.",
+                    file=sys.stderr,
+                )
+                return EXIT_SECRET_BLOCKED
+
+            if args.dry_run:
+                print(
+                    f"=== ORBIT DRY RUN (session={session_key}, round={next_round}, "
+                    f"mode={cfg.mode}, model={cfg.model}, thinking={cfg.thinking}) ==="
+                )
+                if bundle_path:
+                    print(f"[Attachment Bundle]: {bundle_path} ({bundle_path.stat().st_size} bytes)")
+                print(prompt_text)
+                return EXIT_OK
+
+            log_dir.mkdir(parents=True, exist_ok=True)
+            (log_dir / f"round-{next_round:02d}-prompt.md").write_text(prompt_text, encoding="utf-8")
+        else:
+            next_round = max(1, current_round)
+
+        ensure_reviewer_browser(cfg.port, cfg.profile_dir, auto_launch=not args.no_auto_launch)
+        target, is_new_thread, expected_thread_url = open_or_reuse_tab(
+            cfg.port, existing if existing else None
+        )
+        ws_url = target.get("webSocketDebuggerUrl")
+        if not isinstance(ws_url, str) or not ws_url:
+            raise CDPError(
+                f"Target {target.get('id')} has no webSocketDebuggerUrl (close DevTools on that tab)."
+            )
+
+        with CDPSession(ws_url, timeout=30.0) as cdp:
+            cdp.call("Page.enable")
+            pre_state = browser.wait_for_composer(cdp, selectors, timeout=30.0)
+
+            if expected_thread_url:
+                expected_tid = extract_thread_id(expected_thread_url)
+                live_tid = extract_thread_id(str(pre_state.get("href") or ""))
+                if expected_tid and live_tid != expected_tid:
+                    cdp.call("Page.navigate", {"url": expected_thread_url})
+                    time.sleep(1.0)
+                    pre_state = browser.wait_for_composer(cdp, selectors, timeout=30.0)
+
+            baseline_count = int(pre_state.get("responseCount", 0))
+            baseline_last = str(pre_state.get("lastResponse") or "")
+            applied_thinking = cfg.thinking
+
+            if args.collect_only:
+                baseline_count = max(0, baseline_count - 1)
+                baseline_last = ""
+            else:
+                if is_new_thread and browser.switch_gemini_mode(cdp, selectors, cfg.mode):
+                    pre_state = browser.inspect_page_state(cdp, selectors)
+                    baseline_count = int(pre_state.get("responseCount", 0))
+                    baseline_last = str(pre_state.get("lastResponse") or "")
+
+                target_model = cfg.model.strip()
+                if target_model and target_model.lower() not in ("auto", "default", "none"):
+                    switched_ok, switched_model = browser.switch_gemini_model(cdp, selectors, target_model)
+                    if not switched_ok:
+                        print(
+                            f"[MODEL_WARNING]: Could not switch Gemini web model to '{target_model}' "
+                            f"(active='{switched_model or 'unknown'}').",
+                            file=sys.stderr,
+                        )
+                    pre_state = browser.inspect_page_state(cdp, selectors)
+                    baseline_count = int(pre_state.get("responseCount", 0))
+                    baseline_last = str(pre_state.get("lastResponse") or "")
+
+                target_thinking = cfg.thinking.strip()
+                if target_thinking and target_thinking.lower() not in ("auto", "default", "none"):
+                    think_ok, think_label = browser.switch_thinking_level(cdp, selectors, target_thinking)
+                    if not think_ok:
+                        print(
+                            f"[THINKING_WARNING]: No thinking-level control matched '{target_thinking}' "
+                            "on the active Gemini Web UI.",
+                            file=sys.stderr,
+                        )
+                    else:
+                        applied_thinking = think_label
+
+                active_model = str(pre_state.get("activeModel") or "")
+                if cfg.expect_model and active_model and cfg.expect_model.lower() not in active_model.lower():
+                    print(
+                        f"[MODEL_WARNING]: Active Gemini web model '{active_model}' "
+                        f"does not match --expect-model '{cfg.expect_model}'.",
+                        file=sys.stderr,
+                    )
+
+                if bundle_path is not None:
+                    uploaded = browser.upload_attachment_via_cdp(cdp, selectors, bundle_path)
+                    if not uploaded:
+                        fallback_diff = clean_diff[:8000]
+                        if fallback_diff:
+                            prompt_text += f"\n```diff\n{fallback_diff}\n```\n"
+                browser.submit_prompt(cdp, selectors, prompt_text)
+
+                live_href = str(pre_state.get("href") or GEMINI_APP_URL)
+                for _ in range(16):
+                    time.sleep(0.5)
+                    candidate_href = str(cdp.eval_js("location.href") or "")
+                    if extract_thread_id(candidate_href):
+                        live_href = candidate_href
+                        break
+
+                store.upsert(
+                    session_key,
+                    {
+                        "mode": cfg.mode,
+                        "thinking": applied_thinking,
+                        "tab_id": target.get("id"),
+                        "thread_url": live_href,
+                        "round": next_round,
+                        "repo": git_snap["repo_url"],
+                        "branch": git_snap["branch"],
+                        "last_commit": git_snap["commit"],
+                        "last_fingerprint": git_snap["fingerprint"],
+                    },
+                )
+
+            reply_text, final_href, approval_kw, err_banner = browser.poll_for_response(
+                cdp,
+                selectors,
+                baseline_count=baseline_count,
+                baseline_last_text=baseline_last,
+                mode=cfg.mode,
+                timeout_sec=cfg.timeout,
+            )
+
+        log_dir.mkdir(parents=True, exist_ok=True)
+        (log_dir / f"round-{next_round:02d}-reply.md").write_text(reply_text, encoding="utf-8")
+
+        effective_thread_url = (
+            final_href if extract_thread_id(final_href) else str(existing.get("thread_url") or final_href)
+        )
+
+        if approval_kw:
+            store.upsert(
+                session_key,
+                {
+                    "tab_id": target.get("id"),
+                    "thread_url": effective_thread_url,
+                    "round": next_round,
+                    "last_state": "NEEDS_USER_APPROVAL",
+                    "last_fingerprint": git_snap["fingerprint"],
+                },
+            )
+            print(
+                f"[NEEDS_USER_APPROVAL]: Gemini {cfg.mode} paused on browser confirmation "
+                f"('{approval_kw}').\n"
+                f"Thread URL: {effective_thread_url}\n"
+                "Approve in Reviewer Chrome, then re-run with --collect-only.",
+                file=sys.stderr,
+            )
+            return EXIT_ERROR
+
+        if err_banner and not reply_text.strip():
+            print(
+                f"[GEMINI_WEB_ERROR]: Detected web error banner ('{err_banner}') at {effective_thread_url}",
+                file=sys.stderr,
+            )
+            return EXIT_ERROR
+
+        active_model = str(pre_state.get("activeModel") or existing.get("last_model") or "")
+        record = store.upsert(
+            session_key,
+            {
+                "mode": cfg.mode,
+                "thinking": applied_thinking,
+                "tab_id": target.get("id"),
+                "thread_url": effective_thread_url,
+                "round": next_round,
+                "last_state": "OK",
+                "last_model": active_model,
+                "last_commit": git_snap["commit"],
+                "last_fingerprint": git_snap["fingerprint"],
+            },
+        )
+
+        print(reply_text)
+        print(
+            f"\n<!-- orbit: session={session_key} round={record['round']} mode={cfg.mode} "
+            f"model={active_model or 'unknown'} thread={effective_thread_url} -->"
+        )
+        return EXIT_OK
+
+    except CDPError as exc:
+        print(f"[CDP_ERROR]: {exc}", file=sys.stderr)
+        return EXIT_ERROR

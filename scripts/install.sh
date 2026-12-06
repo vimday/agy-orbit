@@ -16,8 +16,7 @@ usage() {
 Usage: ./scripts/install.sh [options]
 
 Options:
-  --plugin               Activate lifecycle hooks template and install full Antigravity plugin
-                         (plugin.json + Stop autopilot gate + /orbit skill).
+  --plugin               Install as a full Antigravity plugin (plugin.json + /orbit skill).
   --skill-only           Install only the /orbit skill into ~/.gemini/config/skills/orbit (default).
   --attach-repo <path>   Optional zero-push GEMINI.md gate in <path>, hidden via
                          `git rev-parse --git-path info/exclude` (worktree-safe;
@@ -62,7 +61,6 @@ while [[ $# -gt 0 ]]; do
 done
 
 chmod +x \
-  "${REPO_DIR}/scripts/orbit_hook.py" \
   "${SKILL_SRC}/scripts/orbit.py" \
   "${SKILL_SRC}/scripts/launch_reviewer_chrome.sh"
 
@@ -128,12 +126,11 @@ if [[ -n "${ATTACH_REPO}" ]]; then
 
 # Antigravity Exclusive: Orbit Co-Pilot Gate
 
-When completing a coding or research milestone after local checks pass, invoke the `/orbit` skill (`orbit.py --context auto`, without committing or pushing unless explicitly requested by the user):
+When completing a coding or research milestone after local checks pass, invoke `/orbit` (`orbit.py --context auto`, without committing or pushing unless explicitly requested by the user):
 
-- `[VERDICT]: PASS_DONE` (exit `0`): Deliver final result to the user.
-- `[VERDICT]: PASS_CONTINUE` (exit `20`): Advance automatically to the next milestone in `Next-Step Plan`.
-- `[VERDICT]: NEEDS_REVISION` (exit `10`): Verify findings locally, fix valid defects, satisfy `Verification Criteria`, and re-run `/orbit`.
-- `[VERDICT]: NEEDS_HUMAN_DECISION` (exit `14`): Halt immediately and present the Decision Brief options to the user.
+- Verify Gemini Web findings locally before applying fixes.
+- If a critique is inaccurate, send counter-evidence back via `--context none`.
+- Advance cleanly across verified milestones, and stop immediately for human sign-off on architectural forks, risk boundaries, or unresolved conflicts.
 EOF
     echo "[OK] Wrote zero-push Antigravity-only gate to ${GEMINI_MD}"
   fi

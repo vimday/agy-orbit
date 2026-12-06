@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Comprehensive end-to-end tests for Orbit (P0 proxy/unknown/drift/upload + P1 4-state/secrets/hooks + P2 lint)."""
+"""Comprehensive end-to-end tests for Orbit v2.0.0 lean CDP transport core."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import base64
 import contextlib
 import hashlib
 import http.server
-import importlib.util
 import io
 import json
 import os
@@ -18,20 +17,24 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-ORBIT_SCRIPT = REPO_ROOT / "skills" / "orbit" / "scripts" / "orbit.py"
-HOOK_SCRIPT = REPO_ROOT / "scripts" / "orbit_hook.py"
+ORBIT_SCRIPTS_DIR = REPO_ROOT / "skills" / "orbit" / "scripts"
+ORBIT_SCRIPT = ORBIT_SCRIPTS_DIR / "orbit.py"
 SKILL_MD = REPO_ROOT / "skills" / "orbit" / "SKILL.md"
 PLUGIN_JSON = REPO_ROOT / "plugin.json"
 
-spec = importlib.util.spec_from_file_location("orbit_mod", ORBIT_SCRIPT)
-assert spec and spec.loader
-orbit = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(orbit)
+if str(ORBIT_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(ORBIT_SCRIPTS_DIR))
+
+import orbit  # noqa: E402
+from orbit_lib import browser as orbit_browser  # noqa: E402
+from orbit_lib import config as orbit_config  # noqa: E402
 
 
 class MockCDPServer:
@@ -40,7 +43,7 @@ class MockCDPServer:
     def __init__(self) -> None:
         self.tabs: Dict[str, Dict[str, Any]] = {}
         self.reply_queue: List[str] = []
-        self.default_reply: str = "[VERDICT]: PASS_DONE\n\n## 1. 审阅建议\nClean.\n\n## 2. 复核标准\nOK.\n\n## 3. 下一步规划\nDone."
+        self.default_reply: str = "Reviewed the patch cleanly. Ready to proceed."
         self.approval_keyword: Optional[str] = None
         self.error_banner: Optional[str] = None
         self.active_model: str = "Gemini 4 Neon"
@@ -53,7 +56,10 @@ class MockCDPServer:
         self.uploaded_files: List[List[str]] = []
         self.mode_switches: List[str] = []
         self.model_switches: List[str] = []
+        self.thinking_switches: List[str] = []
         self.available_models: List[str] = ["Carbon", "Neon"]
+        self.available_thinking: List[str] = ["Low", "High", "Deep Think"]
+        self._open_menu_kind: str = ""
 
         self._ws_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._ws_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -108,8 +114,6 @@ class MockCDPServer:
                 self.end_headers()
                 self.wfile.write(raw)
 
-        import urllib.parse
-
         self._http = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.http_port = self._http.server_address[1]
         self._http_thread = threading.Thread(target=self._http.serve_forever, daemon=True)
@@ -121,10 +125,8 @@ class MockCDPServer:
         self._stop.set()
         self._http.shutdown()
         self._http.server_close()
-        try:
+        with contextlib.suppress(Exception):
             self._ws_sock.close()
-        except Exception:
-            pass
 
     def _accept_ws_loop(self) -> None:
         self._ws_sock.settimeout(0.2)
@@ -228,7 +230,9 @@ class MockCDPServer:
                 elif method == "DOM.getDocument":
                     self._ws_send(conn, json.dumps({"id": req_id, "result": {"root": {"nodeId": 1}}}))
                 elif method == "DOM.querySelector":
-                    self._ws_send(conn, json.dumps({"id": req_id, "result": {"nodeId": self.query_selector_node_id}}))
+                    self._ws_send(
+                        conn, json.dumps({"id": req_id, "result": {"nodeId": self.query_selector_node_id}})
+                    )
                 elif method == "Page.setInterceptFileChooserDialog":
                     self.intercept_file_chooser_history.append(bool(params.get("enabled")))
                     self._ws_send(conn, json.dumps({"id": req_id, "result": {}}))
@@ -314,15 +318,27 @@ class MockCDPServer:
             self.mode_switches.append("task" if '"Task"' in expr else "chat")
             return True
         if "bard-mode-menu-button" in expr:
+            self._open_menu_kind = "model"
+            return True
+        if "thinking" in expr and "reasoning" in expr:
+            if not self.available_thinking:
+                return False
+            self._open_menu_kind = "thinking"
             return True
         if "chosen.click()" in expr:
-            m = re.search(r'const wanted = "([^"]+)"', expr)
-            wanted = (m.group(1) if m else "").lower()
-            for candidate in self.available_models:
-                if wanted and wanted in candidate.lower():
-                    self.active_model = candidate
-                    self.model_switches.append(candidate)
-                    return candidate
+            m = re.search(r"const kws = (\[.*?\]);", expr)
+            kws: List[str] = json.loads(m.group(1)) if m else []
+            if self._open_menu_kind == "model":
+                for candidate in self.available_models:
+                    if any(k in candidate.lower() for k in kws):
+                        self.active_model = candidate
+                        self.model_switches.append(candidate)
+                        return candidate
+            elif self._open_menu_kind == "thinking":
+                for candidate in self.available_thinking:
+                    if any(k in candidate.lower() for k in kws):
+                        self.thinking_switches.append(candidate)
+                        return candidate
             return ""
         if "selectAllChildren" in expr:
             cur_buf.clear()
@@ -344,21 +360,23 @@ class OrbitTests(unittest.TestCase):
         self.tmpdir = tempfile.TemporaryDirectory()
         self.data_dir = Path(self.tmpdir.name) / "orbit-data"
         self.orig_env = {k: os.environ.get(k) for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")}
-        # Poison proxy variables to guarantee P0-1 proxy bypass is always active!
         os.environ["HTTP_PROXY"] = "http://127.0.0.1:1"
         os.environ["HTTPS_PROXY"] = "http://127.0.0.1:1"
         os.environ["ALL_PROXY"] = "socks5://127.0.0.1:1"
 
-        self._orig_poll = orbit.poll_for_response
+        self._orig_poll = orbit_browser.poll_for_response
+        self._orig_sleep = time.sleep
 
         def fast_poll(*args: Any, **kwargs: Any) -> Any:
-            kwargs["poll_interval"] = 0.03
+            kwargs["poll_interval"] = 0.02
             return self._orig_poll(*args, **kwargs)
 
-        orbit.poll_for_response = fast_poll  # type: ignore[assignment]
+        orbit_browser.poll_for_response = fast_poll
+        time.sleep = lambda s: self._orig_sleep(min(float(s), 0.02))
 
     def tearDown(self) -> None:
-        orbit.poll_for_response = self._orig_poll  # type: ignore[assignment]
+        orbit_browser.poll_for_response = self._orig_poll
+        time.sleep = self._orig_sleep
         for k, v in self.orig_env.items():
             if v is None:
                 os.environ.pop(k, None)
@@ -378,384 +396,185 @@ class OrbitTests(unittest.TestCase):
             session,
         ]
 
-    def test_proxy_bypass_four_states_anti_spin_tab_drift_and_decision_resume(self) -> None:
-        # Round 1: NEEDS_REVISION -> exit 10
-        self.server.reply_queue.append(
-            "[VERDICT]: NEEDS_REVISION\n\n## 1. 审阅建议\nFix ts.\n\n## 2. 复核标准\ncargo test\n\n## 3. 下一步规划\nUse arrival_ts."
-        )
-        rc1 = orbit.main([*self._base_args(), "--commit", "c111111", "--summary", "Initial vwap impl"])
-        self.assertEqual(rc1, orbit.EXIT_NEEDS_REVISION)
-        self.assertEqual(len(self.server.tabs), 1)
+    def test_proxy_bypass_binding_tab_drift_approval_and_error_banner(self) -> None:
+        ws = Path(self.tmpdir.name) / "ws-loop"
+        ws.mkdir()
 
-        # Duplicate call with identical commit/diff -> blocked by Anti-Spin (exit 16)
-        rc_spin = orbit.main([*self._base_args(), "--commit", "c111111", "--summary", "Spinning without edits"])
-        self.assertEqual(rc_spin, orbit.EXIT_NO_CHANGES)
+        # Round 1: proxy bypassed + binds session 1-to-1 to new Gemini thread
+        self.server.reply_queue.append("Found edge case on line 42.")
+        out1 = io.StringIO()
+        with contextlib.redirect_stdout(out1):
+            rc1 = orbit.main(
+                [*self._base_args("conv:loop-1"), "--cwd", str(ws), "-m", "Round 1 initial review"]
+            )
+        self.assertEqual(rc1, orbit.EXIT_OK)
+        self.assertIn("Found edge case on line 42.", out1.getvalue())
+        self.assertIn("session=conv:loop-1 round=1", out1.getvalue())
 
-        # Simulate user manually drifting the bound tab to another URL
-        only_tab = next(iter(self.server.tabs.values()))
-        bound_url = only_tab["url"]
-        only_tab["url"] = "https://gemini.google.com/app/drifted_other_thread_999"
+        rec1 = orbit.LockedJsonStore(self.data_dir / "sessions.json").get("conv:loop-1")
+        assert rec1 is not None
+        bound_thread = str(rec1["thread_url"])
+        self.assertTrue(orbit.extract_thread_id(bound_thread))
 
-        # Round 2: new commit c222222 -> recovers drifted tab via Page.navigate and returns PASS_CONTINUE (20)
-        self.server.reply_queue.append(
-            "[VERDICT]: PASS_CONTINUE\n\n## 1. 审阅建议\nClean.\n\n## 2. 复核标准\nin-sample\n\n## 3. 下一步规划\nRun walk-forward."
-        )
-        rc2 = orbit.main([*self._base_args(), "--commit", "c222222", "--summary", "Fixed arrival_ts"])
-        self.assertEqual(rc2, orbit.EXIT_PASS_CONTINUE)
-        self.assertIn(bound_url, self.server.navigated_urls)
-        self.assertEqual(len(self.server.tabs), 1)
+        # Round 2: simulate accidental tab navigation away from bound thread -> recovers via Page.navigate
+        tab_id = str(rec1["tab_id"])
+        self.server.tabs[tab_id]["url"] = "https://gemini.google.com/app/wrongtab99999"
+        self.server.reply_queue.append("Confirmed fix.")
+        rc2 = orbit.main([*self._base_args("conv:loop-1"), "--cwd", str(ws), "-m", "Round 2 verified fix"])
+        self.assertEqual(rc2, orbit.EXIT_OK)
+        self.assertIn(bound_thread, self.server.navigated_urls)
 
-        # Round 3: hits holdout boundary -> NEEDS_HUMAN_DECISION (14) + writes decision-brief.md
-        self.server.reply_queue.append(
-            "[VERDICT]: NEEDS_HUMAN_DECISION\n\n## 4. 决策选项与建议\nOption A vs Option B."
-        )
-        rc3 = orbit.main([*self._base_args(), "--commit", "c333333", "--summary", "Ready for locked-holdout"])
-        self.assertEqual(rc3, orbit.EXIT_NEEDS_HUMAN_DECISION)
-        brief = self.data_dir / "logs" / "conv_uuid-1234" / "decision-brief.md"
-        self.assertTrue(brief.exists())
+        # Approval card pauses with exit 2 and recovers with --collect-only
+        self.server.approval_keyword = "Allow once"
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc_app = orbit.main(
+                [*self._base_args("conv:loop-1"), "--cwd", str(ws), "-m", "Trigger browser approval"]
+            )
+        self.assertEqual(rc_app, orbit.EXIT_ERROR)
+        self.assertIn("[NEEDS_USER_APPROVAL]", err_buf.getvalue())
 
-        # Round 4: human supplies --decision -> resumes cleanly and hits PASS_DONE (0)
-        self.server.reply_queue.append("[VERDICT]: PASS_DONE\n\n## 1. 审阅建议\nAll verified.")
-        rc4 = orbit.main(
-            [
-                *self._base_args(),
-                "--commit",
-                "c333333",
-                "--decision",
-                "Use Option B first",
-                "--summary",
-                "Applied Option B",
-            ]
-        )
-        self.assertEqual(rc4, orbit.EXIT_PASS_DONE)
-        self.assertIn("Use Option B first", self.server.submitted_chunks[-1])
+        self.server.approval_keyword = None
+        self.server.tabs[tab_id]["_responses"].append("Approved and completed.")
+        out_col = io.StringIO()
+        with contextlib.redirect_stdout(out_col):
+            rc_col = orbit.main([*self._base_args("conv:loop-1"), "--cwd", str(ws), "--collect-only"])
+        self.assertEqual(rc_col, orbit.EXIT_OK)
+        self.assertIn("Approved and completed.", out_col.getvalue())
 
-    def test_unknown_verdict_auto_retries_and_never_false_passes(self) -> None:
-        # Both initial reply and format-retry reply lack [VERDICT] -> MUST return 13, NEVER 0!
-        self.server.reply_queue.extend(
-            [
-                "Sorry, I could not access that repository (404).",
-                "Still unable to provide a structured verdict.",
-            ]
-        )
-        rc = orbit.main([*self._base_args("conv:unknown-test"), "--commit", "a1", "--summary", "Test unknown"])
-        self.assertEqual(rc, orbit.EXIT_VERDICT_UNKNOWN)
-        self.assertEqual(len(self.server.submitted_chunks), 2)
-
-        # Format-retry succeeds on second attempt -> returns proper verdict!
-        self.server.reply_queue.extend(
-            [
-                "Analysis without header.",
-                "[VERDICT]: PASS_DONE\n\n## 1. 审阅建议\nFixed header.",
-            ]
-        )
-        rc_ok = orbit.main([*self._base_args("conv:retry-ok"), "--commit", "a2", "--summary", "Test retry success"])
-        self.assertEqual(rc_ok, orbit.EXIT_PASS_DONE)
+        # Empty reply + web error banner returns EXIT_ERROR (2)
+        self.server.error_banner = "Something went wrong"
+        self.server.tabs[tab_id]["_responses"] = []
+        self.server.reply_queue.clear()
+        self.server.reply_queue.append("")
+        err_banner_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_banner_buf):
+            rc_err = orbit.main([*self._base_args("conv:err-1"), "--cwd", str(ws), "-m", "Trigger web error"])
+        self.assertEqual(rc_err, orbit.EXIT_ERROR)
+        self.assertIn("[GEMINI_WEB_ERROR]", err_banner_buf.getvalue())
 
     def test_secret_scanner_blocks_and_redact_allows(self) -> None:
-        fake_key = "sk-proj-" + ("A1b2C3d4" * 4)
-        rc_blocked = orbit.main(
-            [
-                *self._base_args("conv:sec"),
-                "--dry-run",
-                "--summary",
-                f"Config uses token {fake_key}",
-            ]
-        )
-        self.assertEqual(rc_blocked, orbit.EXIT_SECRET_BLOCKED)
-
-        rc_redacted = orbit.main(
-            [
-                *self._base_args("conv:sec"),
-                "--dry-run",
-                "--redact",
-                "--summary",
-                f"Config uses token {fake_key}",
-            ]
-        )
-        self.assertEqual(rc_redacted, orbit.EXIT_PASS_DONE)
-
-    def test_cdp_attachment_upload_mode(self) -> None:
-        self.server.reply_queue.append("[VERDICT]: PASS_DONE\n\n## 1. Review Findings\nBundle read.")
-        rc = orbit.main(
-            [
-                *self._base_args("conv:upload-test"),
-                "--context",
-                "upload",
-                "--lang",
-                "en",
-                "--preset",
-                "plan-grill",
-                "--commit",
-                "b123",
-                "--summary",
-                "Large patch uploaded via CDP DOM.setFileInputFiles",
-            ]
-        )
-        self.assertEqual(rc, orbit.EXIT_PASS_DONE)
-        self.assertEqual(len(self.server.uploaded_files), 1)
-        self.assertTrue(self.server.uploaded_files[0][0].endswith("orbit-bundle-r01.md"))
-
-    def test_stop_hook_lifecycle(self) -> None:
-        env = {**os.environ, "ORBIT_DATA_DIR": str(self.data_dir)}
-        ws = Path(self.tmpdir.name) / "mock-ws"
+        ws = Path(self.tmpdir.name) / "sec-inline"
         ws.mkdir()
+        fake_gh = "ghp_" + ("A1b2C3d4E5" * 4)
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc_block = orbit.main([*self._base_args("conv:sec"), "--cwd", str(ws), "-m", f"Token: {fake_gh}"])
+        self.assertEqual(rc_block, orbit.EXIT_SECRET_BLOCKED)
+        self.assertIn("[SECRET_SCAN_BLOCKED]", err_buf.getvalue())
 
-        # 1. SessionStart records workspace -> conversationId
-        p_start = subprocess.run(
-            [sys.executable, str(HOOK_SCRIPT)],
-            input=json.dumps(
-                {
-                    "hookEventName": "SessionStart",
-                    "conversationId": "uuid-hook-1",
-                    "cwd": str(ws),
-                    "workspacePaths": [str(ws)],
-                }
-            ),
-            capture_output=True,
-            text=True,
-            env=env,
-            check=True,
+        rc_ok = orbit.main(
+            [*self._base_args("conv:sec"), "--cwd", str(ws), "--redact", "-m", f"Token: {fake_gh}"]
         )
-        self.assertEqual(json.loads(p_start.stdout), {})
+        self.assertEqual(rc_ok, orbit.EXIT_OK)
+        self.assertTrue(self.server.submitted_chunks)
+        sent = self.server.submitted_chunks[-1]
+        self.assertNotIn(fake_gh, sent)
+        self.assertIn("[REDACTED:", sent)
 
-        # 2. Stop when autopilot is OFF -> allows stop ({})
-        stop_payload = {
-            "hookEventName": "Stop",
-            "conversationId": "uuid-hook-1",
-            "cwd": str(ws),
-            "fullyIdle": True,
-            "terminationReason": "NO_TOOL_CALL",
-            "continuationActive": False,
-        }
-        p_off = subprocess.run(
-            [sys.executable, str(HOOK_SCRIPT)],
-            input=json.dumps(stop_payload),
-            capture_output=True,
-            text=True,
-            env=env,
-            check=True,
-        )
-        self.assertEqual(json.loads(p_off.stdout), {})
-
-        # 3. Enable autopilot for uuid-hook-1 -> Stop hook returns {"decision": "continue", ...}
-        orbit.main(["auto", "on", "--data-dir", str(self.data_dir), "--session", "conv:uuid-hook-1"])
-        p_on = subprocess.run(
-            [sys.executable, str(HOOK_SCRIPT)],
-            input=json.dumps(stop_payload),
-            capture_output=True,
-            text=True,
-            env=env,
-            check=True,
-        )
-        decision_on = json.loads(p_on.stdout)
-        self.assertEqual(decision_on.get("decision"), "continue")
-
-        # 4. Once NEEDS_HUMAN_DECISION is recorded, Stop hook returns {} immediately!
-        orbit.LockedJsonStore(self.data_dir / "sessions.json").upsert(
-            "conv:uuid-hook-1",
-            {"last_verdict": "NEEDS_HUMAN_DECISION", "last_fingerprint": "non-git"},
-        )
-        p_halt = subprocess.run(
-            [sys.executable, str(HOOK_SCRIPT)],
-            input=json.dumps(stop_payload),
-            capture_output=True,
-            text=True,
-            env=env,
-            check=True,
-        )
-        self.assertEqual(json.loads(p_halt.stdout), {})
-
-    def test_plugin_manifest_and_skill_md_strict_compliance(self) -> None:
-        manifest = json.loads(PLUGIN_JSON.read_text(encoding="utf-8"))
-        self.assertRegex(manifest["name"], r"^[a-z0-9]+(-[a-z0-9]+)*$")
-        for forbidden in ("antigravity", "gemini", "claude", "cursor"):
-            self.assertFalse(manifest["name"].startswith(forbidden))
-            self.assertFalse(manifest["displayName"].lower().startswith(forbidden))
-        self.assertTrue((REPO_ROOT / manifest["logo"]).exists())
-        self.assertLessEqual(len(manifest.get("suggestedPrompts", [])), 3)
-
-        skill_text = SKILL_MD.read_text(encoding="utf-8")
-        self.assertNotIn("~/.gemini/config/skills", skill_text)
-        self.assertNotIn("\u2014", skill_text)
-        self.assertNotIn("\u2013", skill_text)
-        self.assertLess(len(skill_text.splitlines()), 500)
-
-        for doc_rel in ("README.md", "docs/README.zh-CN.md"):
-            doc_text = (REPO_ROOT / doc_rel).read_text(encoding="utf-8")
-            self.assertNotIn("<your-org>", doc_text)
-
-    def test_unknown_verdict_is_terminal_in_stop_hook(self) -> None:
-        ws = Path(self.tmpdir.name) / "non-git-ws"
-        ws.mkdir()
-        self.server.reply_queue.extend(
-            [
-                "No verdict here.",
-                "Still malformed output.",
-            ]
-        )
-        rc = orbit.main([*self._base_args("conv:uuid-unknown-hook"), "--cwd", str(ws), "--summary", "Trigger unknown"])
-        self.assertEqual(rc, orbit.EXIT_VERDICT_UNKNOWN)
-
-        rec = orbit.LockedJsonStore(self.data_dir / "sessions.json").get("conv:uuid-unknown-hook")
-        assert rec is not None
-        self.assertEqual(rec["last_verdict"], "VERDICT_UNKNOWN")
-
-        orbit.main(["auto", "on", "--data-dir", str(self.data_dir), "--cwd", str(ws), "--session", "conv:uuid-unknown-hook"])
-        env = {**os.environ, "ORBIT_DATA_DIR": str(self.data_dir)}
-        p = subprocess.run(
-            [sys.executable, str(HOOK_SCRIPT)],
-            input=json.dumps(
-                {
-                    "hookEventName": "Stop",
-                    "conversationId": "uuid-unknown-hook",
-                    "cwd": str(ws),
-                    "fullyIdle": True,
-                    "terminationReason": "NO_TOOL_CALL",
-                    "continuationActive": False,
-                }
-            ),
-            capture_output=True,
-            text=True,
-            env=env,
-            check=True,
-        )
-        self.assertEqual(json.loads(p.stdout), {})
-
-    def test_stop_hook_real_git_subdir_untracked_and_resume_after_decision(self) -> None:
-        repo = Path(self.tmpdir.name) / "real-repo"
-        sub = repo / "sub" / "nested"
-        sub.mkdir(parents=True)
-        subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
-        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
-        (repo / "main.py").write_text("print('v1')\n", encoding="utf-8")
-        subprocess.run(["git", "add", "main.py"], cwd=repo, check=True, capture_output=True)
-        subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
-
-        env = {**os.environ, "ORBIT_DATA_DIR": str(self.data_dir)}
-        orbit.main(["auto", "on", "--data-dir", str(self.data_dir), "--cwd", str(repo), "--session", "conv:git-hook-1"])
-
-        stop_sub_payload = {
-            "hookEventName": "Stop",
-            "conversationId": "git-hook-2",
-            "cwd": str(sub),
-            "fullyIdle": True,
-            "terminationReason": "NO_TOOL_CALL",
-            "continuationActive": False,
-        }
-        # Subdirectory cwd must match ws:<repo_root> autopilot config
-        p1 = subprocess.run(
-            [sys.executable, str(HOOK_SCRIPT)],
-            input=json.dumps(stop_sub_payload),
-            capture_output=True,
-            text=True,
-            env=env,
-            check=True,
-        )
-        self.assertEqual(json.loads(p1.stdout).get("decision"), "continue")
-
-        # Record NEEDS_HUMAN_DECISION at current fingerprint -> Stop hook must halt ({})
-        fp1 = orbit.collect_git_snapshot(sub)["fingerprint"]
-        orbit.LockedJsonStore(self.data_dir / "sessions.json").upsert(
-            "conv:git-hook-2",
-            {"last_verdict": "NEEDS_HUMAN_DECISION", "last_fingerprint": fp1},
-        )
-        p2 = subprocess.run(
-            [sys.executable, str(HOOK_SCRIPT)],
-            input=json.dumps(stop_sub_payload),
-            capture_output=True,
-            text=True,
-            env=env,
-            check=True,
-        )
-        self.assertEqual(json.loads(p2.stdout), {})
-
-        # Create a brand-new untracked file in sub/ -> fingerprint must change and hook must resume!
-        new_mod = sub / "new_module.py"
-        new_mod.write_text("def hello():\n    return 'world'\n", encoding="utf-8")
-        snap2 = orbit.collect_git_snapshot(sub)
-        self.assertNotEqual(snap2["fingerprint"], fp1)
-        self.assertIn("sub/nested/new_module.py", snap2["diff_patch"])
-
-        p3 = subprocess.run(
-            [sys.executable, str(HOOK_SCRIPT)],
-            input=json.dumps(stop_sub_payload),
-            capture_output=True,
-            text=True,
-            env=env,
-            check=True,
-        )
-        self.assertEqual(json.loads(p3.stdout).get("decision"), "continue")
-
-        # Modifying the untracked file must change fingerprint again (no false ANTI_SPIN)
-        new_mod.write_text("def hello():\n    return 'orbit'\n", encoding="utf-8")
-        snap3 = orbit.collect_git_snapshot(sub)
-        self.assertNotEqual(snap3["fingerprint"], snap2["fingerprint"])
-
-    def test_upload_fallback_never_leaks_unredacted_secrets(self) -> None:
-        repo = Path(self.tmpdir.name) / "leak-repo"
+    def test_redact_strips_sensitive_file_diffs_completely(self) -> None:
+        repo = Path(self.tmpdir.name) / "redact-files-repo"
         repo.mkdir()
         subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True
+        )
         subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
-        (repo / "app.py").write_text("TOKEN = 'none'\n", encoding="utf-8")
-        subprocess.run(["git", "add", "app.py"], cwd=repo, check=True, capture_output=True)
+        (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        (repo / ".orbitignore").write_text("INTERNAL_NOTES.md\n", encoding="utf-8")
+        subprocess.run(["git", "add", "app.py", ".orbitignore"], cwd=repo, check=True, capture_output=True)
         subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
 
-        fake_secret = "sk-proj-" + ("Z9y8X7w6" * 4)
-        (repo / "app.py").write_text(f"TOKEN = '{fake_secret}'\n", encoding="utf-8")
+        (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+        (repo / ".env").write_text("DB_PASS=plain_env_secret_999\n", encoding="utf-8")
+        (repo / "INTERNAL_NOTES.md").write_text("strategy_weight = 0.87\n", encoding="utf-8")
 
-        self.server.query_selector_node_id = 0
-        self.server.emit_file_chooser_backend_id = None
-        self.server.reply_queue.append("[VERDICT]: PASS_DONE\n\n## 1. 审阅建议\nOK.")
+        rc_block = orbit.main(
+            [*self._base_args("conv:redact-file"), "--cwd", str(repo), "--dry-run", "-m", "Check secrets"]
+        )
+        self.assertEqual(rc_block, orbit.EXIT_SECRET_BLOCKED)
 
-        rc = orbit.main(
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc_dry = orbit.main(
+                [
+                    *self._base_args("conv:redact-file"),
+                    "--cwd",
+                    str(repo),
+                    "--dry-run",
+                    "--redact",
+                    "-m",
+                    "Check redacted dry run",
+                ]
+            )
+        self.assertEqual(rc_dry, orbit.EXIT_OK)
+        dry_out = buf.getvalue()
+        self.assertNotIn("plain_env_secret_999", dry_out)
+        self.assertNotIn("strategy_weight = 0.87", dry_out)
+        self.assertIn("[REDACTED_SENSITIVE_FILE:", dry_out)
+        self.assertIn("+x = 2", dry_out)
+
+        self.server.reply_queue.append("Bundle verified.")
+        rc_up = orbit.main(
             [
-                *self._base_args("conv:fallback-redact"),
+                *self._base_args("conv:redact-file-up"),
                 "--cwd",
                 str(repo),
                 "--context",
                 "upload",
                 "--redact",
-                "--summary",
-                "Upload fallback security check",
+                "-m",
+                "Check redacted bundle",
             ]
         )
-        self.assertEqual(rc, orbit.EXIT_PASS_DONE)
+        self.assertEqual(rc_up, orbit.EXIT_OK)
+        bundle = self.data_dir / "logs" / "conv_redact-file-up" / "orbit-bundle-r01.md"
+        bundle_txt = bundle.read_text(encoding="utf-8")
+        self.assertNotIn("plain_env_secret_999", bundle_txt)
+        self.assertNotIn("strategy_weight = 0.87", bundle_txt)
+        self.assertIn("[REDACTED_SENSITIVE_FILE:", bundle_txt)
+        self.assertIn("+x = 2", bundle_txt)
+
+    def test_upload_fallback_never_leaks_unredacted_secrets(self) -> None:
+        ws = Path(self.tmpdir.name) / "fallback-ws"
+        ws.mkdir()
+        subprocess.run(["git", "init"], cwd=ws, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "config", "user.email", "test@example.com"], cwd=ws, check=True, capture_output=True
+        )
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=ws, check=True, capture_output=True)
+        (ws / "app.py").write_text("print('ok')\n", encoding="utf-8")
+        subprocess.run(["git", "add", "app.py"], cwd=ws, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=ws, check=True, capture_output=True)
+
+        fake_secret = "sk-" + ("Z9y8X7w6V5" * 4)
+        (ws / "app.py").write_text(f"TOKEN = '{fake_secret}'\n", encoding="utf-8")
+
+        self.server.query_selector_node_id = 0
+        self.server.emit_file_chooser_backend_id = None
+        rc = orbit.main(
+            [
+                *self._base_args("conv:fallback-redact"),
+                "--cwd",
+                str(ws),
+                "--context",
+                "upload",
+                "--redact",
+                "-m",
+                "Check upload fallback redaction",
+            ]
+        )
+        self.assertEqual(rc, orbit.EXIT_OK)
+        self.assertTrue(self.server.submitted_chunks)
         sent = self.server.submitted_chunks[-1]
         self.assertNotIn(fake_secret, sent)
         self.assertIn("[REDACTED:", sent)
-
-    def test_file_chooser_interception_upload(self) -> None:
-        self.server.query_selector_node_id = 0
-        self.server.emit_file_chooser_backend_id = 777
-        self.server.reply_queue.append("[VERDICT]: PASS_DONE\n\n## 1. Review Findings\nAttached via FileChooser.")
-
-        rc = orbit.main(
-            [
-                *self._base_args("conv:chooser-upload"),
-                "--context",
-                "upload",
-                "--lang",
-                "en",
-                "--commit",
-                "f777",
-                "--summary",
-                "Upload via intercepted file chooser",
-            ]
-        )
-        self.assertEqual(rc, orbit.EXIT_PASS_DONE)
-        self.assertEqual(self.server.intercept_file_chooser_history, [True, False])
-        self.assertEqual(len(self.server.upload_calls), 1)
-        self.assertEqual(self.server.upload_calls[0]["backendNodeId"], 777)
-        self.assertTrue(self.server.upload_calls[0]["files"][0].endswith("orbit-bundle-r01.md"))
 
     def test_secret_glob_precision(self) -> None:
         ws = Path(self.tmpdir.name) / "glob-ws"
         ws.mkdir()
         _, findings_ok = orbit.scan_outbound_payload(
-            texts=["clean summary"],
+            texts=["clean message"],
             changed_files=["src/secret_scanner.py", "tests/test_secrets.py"],
             repo_root=ws,
             redact=False,
@@ -763,7 +582,7 @@ class OrbitTests(unittest.TestCase):
         self.assertEqual(findings_ok, [])
 
         _, findings_bad = orbit.scan_outbound_payload(
-            texts=["clean summary"],
+            texts=["clean message"],
             changed_files=[".env.local", "config/prod.secret"],
             repo_root=ws,
             redact=False,
@@ -772,32 +591,279 @@ class OrbitTests(unittest.TestCase):
 
         (ws / ".orbitignore").write_text("INTERNAL_NOTES.md\n", encoding="utf-8")
         _, findings_custom = orbit.scan_outbound_payload(
-            texts=["clean summary"],
+            texts=["clean message"],
             changed_files=["INTERNAL_NOTES.md"],
             repo_root=ws,
             redact=False,
         )
         self.assertEqual(len(findings_custom), 1)
 
+    def test_context_upload_and_none_modes(self) -> None:
+        repo = Path(self.tmpdir.name) / "ctx-repo"
+        repo.mkdir()
+        subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True
+        )
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+        (repo / "lib.py").write_text("v = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "lib.py"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+        (repo / "lib.py").write_text("v = 2\n", encoding="utf-8")
+
+        self.server.reply_queue.extend(["Uploaded bundle read.", "Rebuttal noted."])
+        rc_up = orbit.main(
+            [
+                *self._base_args("conv:ctx-up"),
+                "--cwd",
+                str(repo),
+                "--context",
+                "upload",
+                "-m",
+                "Audit diff bundle",
+            ]
+        )
+        self.assertEqual(rc_up, orbit.EXIT_OK)
+        self.assertEqual(len(self.server.uploaded_files), 1)
+        self.assertTrue(self.server.uploaded_files[0][0].endswith("orbit-bundle-r01.md"))
+
+        rc_none = orbit.main(
+            [
+                *self._base_args("conv:ctx-up"),
+                "--cwd",
+                str(repo),
+                "--context",
+                "none",
+                "-m",
+                "Follow-up question without re-sending diff",
+            ]
+        )
+        self.assertEqual(rc_none, orbit.EXIT_OK)
+        self.assertEqual(len(self.server.uploaded_files), 1)
+        self.assertNotIn("+v = 2", self.server.submitted_chunks[-1])
+        self.assertIn("Follow-up question without re-sending diff", self.server.submitted_chunks[-1])
+
+    def test_file_chooser_interception_upload(self) -> None:
+        ws = Path(self.tmpdir.name) / "chooser-ws"
+        ws.mkdir()
+        self.server.query_selector_node_id = 0
+        self.server.emit_file_chooser_backend_id = 777
+        self.server.reply_queue.append("Attached via FileChooser.")
+
+        rc = orbit.main(
+            [
+                *self._base_args("conv:chooser-upload"),
+                "--cwd",
+                str(ws),
+                "--context",
+                "upload",
+                "--commit",
+                "f777",
+                "-m",
+                "Upload via intercepted file chooser",
+            ]
+        )
+        self.assertEqual(rc, orbit.EXIT_OK)
+        self.assertEqual(self.server.intercept_file_chooser_history, [True, False])
+        self.assertEqual(len(self.server.upload_calls), 1)
+        self.assertEqual(self.server.upload_calls[0]["backendNodeId"], 777)
+        self.assertTrue(self.server.upload_calls[0]["files"][0].endswith("orbit-bundle-r01.md"))
+
     def test_doctor_reuses_existing_gemini_tab_and_reports_active_model(self) -> None:
         self.server.active_model = "Gemini 4 Neon"
-        rc1 = orbit.main([*self._base_args("conv:doc1"), "--doctor", "--expect-model", "Neon"])
+        out1 = io.StringIO()
+        with contextlib.redirect_stdout(out1):
+            rc1 = orbit.main([*self._base_args("conv:doc1"), "--doctor", "--expect-model", "Neon"])
         rc2 = orbit.main([*self._base_args("conv:doc2"), "--doctor", "--expect-model", "Neon"])
-        self.assertEqual(rc1, orbit.EXIT_PASS_DONE)
-        self.assertEqual(rc2, orbit.EXIT_PASS_DONE)
+        self.assertEqual(rc1, orbit.EXIT_OK)
+        self.assertEqual(rc2, orbit.EXIT_OK)
         self.assertEqual(len(self.server.tabs), 1)
+        self.assertIn("active_model=Gemini 4 Neon", out1.getvalue())
+        self.assertIn("configured={mode=task, model=Neon, thinking=auto}", out1.getvalue())
+
+    def test_default_task_mode_and_neon_model_auto_switch(self) -> None:
+        ws = Path(self.tmpdir.name) / "neon-ws"
+        ws.mkdir()
+        self.server.active_model = "Carbon"
+        self.server.available_models = ["Carbon", "Neon"]
+        self.server.reply_queue.append("Clean.")
+
+        rc = orbit.main([*self._base_args("conv:task-neon"), "--cwd", str(ws), "-m", "Default task+neon"])
+        self.assertEqual(rc, orbit.EXIT_OK)
+        self.assertEqual(self.server.mode_switches, ["task"])
+        self.assertEqual(self.server.model_switches, ["Neon"])
+        rec = orbit.LockedJsonStore(self.data_dir / "sessions.json").get("conv:task-neon")
+        assert rec is not None
+        self.assertEqual(rec["mode"], "task")
+        self.assertEqual(rec["last_model"], "Neon")
+
+        # --model auto keeps current browser model without switching
+        self.server.active_model = "Carbon"
+        self.server.reply_queue.append("Clean.")
+        rc_auto = orbit.main(
+            [
+                *self._base_args("conv:model-auto"),
+                "--cwd",
+                str(ws),
+                "--model",
+                "auto",
+                "-m",
+                "Keep current model",
+            ]
+        )
+        self.assertEqual(rc_auto, orbit.EXIT_OK)
+        self.assertEqual(self.server.model_switches, ["Neon"])
+
+        # Unavailable target model warns gracefully without failing
+        err_buf = io.StringIO()
+        self.server.reply_queue.append("Clean.")
+        with contextlib.redirect_stderr(err_buf):
+            rc_missing = orbit.main(
+                [
+                    *self._base_args("conv:model-missing"),
+                    "--cwd",
+                    str(ws),
+                    "--model",
+                    "NonExistentModel",
+                    "-m",
+                    "Missing model graceful warning",
+                ]
+            )
+        self.assertEqual(rc_missing, orbit.EXIT_OK)
+        self.assertIn("[MODEL_WARNING]", err_buf.getvalue())
+
+    def test_layered_config_precedence_and_config_cli(self) -> None:
+        ws = Path(self.tmpdir.name) / "cfg-ws"
+        sub = ws / "sub"
+        sub.mkdir(parents=True)
+        global_cfg = Path(self.tmpdir.name) / "global_config.json"
+
+        orbit_config.save_config(
+            {"mode": "chat", "model": "Carbon", "thinking": "low"},
+            scope="global",
+            global_config_path=global_cfg,
+        )
+        cfg1 = orbit_config.load_config(sub, global_config_path=global_cfg)
+        self.assertEqual((cfg1.mode, cfg1.model, cfg1.thinking), ("chat", "Carbon", "low"))
+
+        rc_set = orbit.main(
+            [
+                "config",
+                "set",
+                "--scope",
+                "workspace",
+                "--cwd",
+                str(ws),
+                "--mode",
+                "task",
+                "--model",
+                "Neon",
+                "--thinking",
+                "deep",
+            ]
+        )
+        self.assertEqual(rc_set, orbit.EXIT_OK)
+        cfg2 = orbit_config.load_config(sub, global_config_path=global_cfg)
+        self.assertEqual((cfg2.mode, cfg2.model, cfg2.thinking), ("task", "Neon", "deep"))
+
+        orig_thinking = os.environ.get("ORBIT_THINKING")
+        os.environ["ORBIT_THINKING"] = "medium"
+        try:
+            cfg3 = orbit_config.load_config(sub, {"thinking": "high"}, global_config_path=global_cfg)
+            self.assertEqual(cfg3.thinking, "high")
+            cfg4 = orbit_config.load_config(sub, global_config_path=global_cfg)
+            self.assertEqual(cfg4.thinking, "medium")
+        finally:
+            if orig_thinking is None:
+                os.environ.pop("ORBIT_THINKING", None)
+            else:
+                os.environ["ORBIT_THINKING"] = orig_thinking
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc_show = orbit.main(["config", "show", "--cwd", str(sub), "--thinking", "low"])
+        self.assertEqual(rc_show, orbit.EXIT_OK)
+        shown = json.loads(buf.getvalue())
+        self.assertEqual(shown["thinking"], "low")
+        self.assertEqual(shown["mode"], "task")
+
+    def test_thinking_level_selection_and_graceful_fallback(self) -> None:
+        ws = Path(self.tmpdir.name) / "think-ws"
+        ws.mkdir()
+        orbit_config.save_config(
+            {"mode": "chat", "model": "Carbon", "thinking": "high"},
+            scope="workspace",
+            work_dir=ws,
+        )
+        self.server.active_model = "Carbon"
+        self.server.reply_queue.append("Thinking high OK.")
+        rc_ok = orbit.main([*self._base_args("conv:think-ok"), "--cwd", str(ws), "-m", "Test thinking high"])
+        self.assertEqual(rc_ok, orbit.EXIT_OK)
+        self.assertEqual(self.server.thinking_switches, ["High"])
+
+        self.server.available_thinking = []
+        self.server.reply_queue.append("Fallback OK.")
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc_warn = orbit.main(
+                [
+                    *self._base_args("conv:think-warn"),
+                    "--cwd",
+                    str(ws),
+                    "--thinking",
+                    "deep",
+                    "-m",
+                    "Test missing thinking control",
+                ]
+            )
+        self.assertEqual(rc_warn, orbit.EXIT_OK)
+        self.assertIn("[THINKING_WARNING]", err_buf.getvalue())
+
+    def test_live_dom_calibration_selectors_and_privacy_filters(self) -> None:
+        self.assertIn("对话", orbit.DEFAULT_SELECTORS["chat_toggle_keywords"])
+        src = (REPO_ROOT / "skills" / "orbit" / "scripts" / "orbit_lib" / "browser.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("hasSignInBtn", src)
+        self.assertIn("bard-sidenav", src)
+
+    def test_plugin_manifest_and_skill_md_strict_compliance(self) -> None:
+        manifest = json.loads(PLUGIN_JSON.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["name"], "orbit")
+        self.assertEqual(manifest["version"], "2.0.0")
+        self.assertFalse(manifest["name"].startswith(("antigravity", "gemini", "claude", "cursor")))
+        self.assertFalse(
+            manifest["displayName"].lower().startswith(("antigravity", "gemini", "claude", "cursor"))
+        )
+        self.assertIn("homepage", manifest)
+        self.assertIn("repository", manifest)
+        self.assertFalse((REPO_ROOT / "hooks.json").exists())
+
+        skill_txt = SKILL_MD.read_text(encoding="utf-8")
+        self.assertTrue(skill_txt.startswith("---\nname: orbit\n"))
+        self.assertLess(len(skill_txt.splitlines()), 100)
 
     def test_install_sh_syntax_and_worktree_exclude(self) -> None:
         main_repo = Path(self.tmpdir.name) / "main-repo"
         worktree_dir = Path(self.tmpdir.name) / "wt-branch"
         main_repo.mkdir()
         subprocess.run(["git", "init"], cwd=main_repo, check=True, capture_output=True)
-        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=main_repo, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "config", "user.email", "test@example.com"],
+            cwd=main_repo,
+            check=True,
+            capture_output=True,
+        )
         subprocess.run(["git", "config", "user.name", "Test"], cwd=main_repo, check=True, capture_output=True)
         (main_repo / "README.md").write_text("hi\n", encoding="utf-8")
         subprocess.run(["git", "add", "README.md"], cwd=main_repo, check=True, capture_output=True)
         subprocess.run(["git", "commit", "-m", "init"], cwd=main_repo, check=True, capture_output=True)
-        subprocess.run(["git", "worktree", "add", str(worktree_dir), "-b", "wt-feat"], cwd=main_repo, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "worktree", "add", str(worktree_dir), "-b", "wt-feat"],
+            cwd=main_repo,
+            check=True,
+            capture_output=True,
+        )
 
         cfg_dir = Path(self.tmpdir.name) / "gem-cfg"
         if sys.platform == "win32":
@@ -816,16 +882,19 @@ class OrbitTests(unittest.TestCase):
                 capture_output=True,
             )
         else:
-            subprocess.run(
-                ["bash", "-n", str(REPO_ROOT / "scripts" / "install.sh")],
-                check=True,
-            )
+            subprocess.run(["bash", "-n", str(REPO_ROOT / "scripts" / "install.sh")], check=True)
             subprocess.run(
                 ["bash", "-n", str(REPO_ROOT / "skills" / "orbit" / "scripts" / "launch_reviewer_chrome.sh")],
                 check=True,
             )
             subprocess.run(
-                ["bash", str(REPO_ROOT / "scripts" / "install.sh"), "--skill-only", "--attach-repo", str(worktree_dir)],
+                [
+                    "bash",
+                    str(REPO_ROOT / "scripts" / "install.sh"),
+                    "--skill-only",
+                    "--attach-repo",
+                    str(worktree_dir),
+                ],
                 env={**os.environ, "GEMINI_CONFIG_DIR": str(cfg_dir)},
                 check=True,
                 capture_output=True,
@@ -841,203 +910,21 @@ class OrbitTests(unittest.TestCase):
         exclude_path = Path(exclude_rel) if Path(exclude_rel).is_absolute() else (worktree_dir / exclude_rel)
         self.assertIn("/GEMINI.md", exclude_path.read_text(encoding="utf-8"))
 
-    def test_redact_strips_sensitive_file_diffs_completely(self) -> None:
-        repo = Path(self.tmpdir.name) / "redact-files-repo"
-        repo.mkdir()
-        subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
-        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
-        (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
-        (repo / ".orbitignore").write_text("INTERNAL_NOTES.md\n", encoding="utf-8")
-        subprocess.run(["git", "add", "app.py", ".orbitignore"], cwd=repo, check=True, capture_output=True)
-        subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
-
-        (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
-        (repo / ".env").write_text("DB_PASS=plain_env_secret_999\n", encoding="utf-8")
-        (repo / "INTERNAL_NOTES.md").write_text("strategy_weight = 0.87\n", encoding="utf-8")
-
-        rc_block = orbit.main(
-            [*self._base_args("conv:redact-file"), "--cwd", str(repo), "--dry-run", "--summary", "Check secrets"]
-        )
-        self.assertEqual(rc_block, orbit.EXIT_SECRET_BLOCKED)
-
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            rc_dry = orbit.main(
-                [
-                    *self._base_args("conv:redact-file"),
-                    "--cwd",
-                    str(repo),
-                    "--dry-run",
-                    "--redact",
-                    "--summary",
-                    "Check redacted dry run",
-                ]
-            )
-        self.assertEqual(rc_dry, orbit.EXIT_PASS_DONE)
-        dry_out = buf.getvalue()
-        self.assertNotIn("plain_env_secret_999", dry_out)
-        self.assertNotIn("strategy_weight = 0.87", dry_out)
-        self.assertIn("[REDACTED_SENSITIVE_FILE:", dry_out)
-        self.assertIn("+x = 2", dry_out)
-
-        self.server.reply_queue.append("[VERDICT]: PASS_DONE\n\n## 1. Review Findings\nClean.")
-        rc_up = orbit.main(
-            [
-                *self._base_args("conv:redact-file-up"),
-                "--cwd",
-                str(repo),
-                "--context",
-                "upload",
-                "--redact",
-                "--summary",
-                "Check redacted bundle",
-            ]
-        )
-        self.assertEqual(rc_up, orbit.EXIT_PASS_DONE)
-        bundle = self.data_dir / "logs" / "conv_redact-file-up" / "orbit-bundle-r01.md"
-        bundle_txt = bundle.read_text(encoding="utf-8")
-        self.assertNotIn("plain_env_secret_999", bundle_txt)
-        self.assertNotIn("strategy_weight = 0.87", bundle_txt)
-        self.assertIn("[REDACTED_SENSITIVE_FILE:", bundle_txt)
-        self.assertIn("+x = 2", bundle_txt)
-
-    def test_parse_verdict_strict_line_anchor(self) -> None:
-        self.assertEqual(
-            orbit.parse_verdict("- `[VERDICT]: PASS_DONE` — contract bullet item\nNo actual header."),
-            "UNKNOWN",
-        )
-        self.assertEqual(
-            orbit.parse_verdict("* `[VERDICT]: PASS_DONE` — asterisk bullet item\nNo actual header."),
-            "UNKNOWN",
-        )
-        self.assertEqual(
-            orbit.parse_verdict("The contract requires [VERDICT]: PASS_DONE on line 1."),
-            "UNKNOWN",
-        )
-        self.assertEqual(
-            orbit.parse_verdict("`[VERDICT]: NEEDS_REVISION`\n\n## 1. 审阅建议\nBug."),
-            "NEEDS_REVISION",
-        )
-        self.assertEqual(
-            orbit.parse_verdict("[VERDICT]: NEEDS_REVISION\n\n## 1. Review Findings\nBug."),
-            "NEEDS_REVISION",
-        )
-        self.assertEqual(
-            orbit.parse_verdict("**[VERDICT]: PASS_CONTINUE**\n\nNext step."),
-            "PASS_CONTINUE",
-        )
-        self.assertEqual(
-            orbit.parse_verdict("## [VERDICT]: NEEDS_HUMAN_DECISION\n\nChoose."),
-            "NEEDS_HUMAN_DECISION",
-        )
-
-    def test_live_dom_calibration_selectors_and_privacy_filters(self) -> None:
-        self.assertIn("对话", orbit.DEFAULT_SELECTORS["chat_toggle_keywords"])
-        src = (REPO_ROOT / "skills" / "orbit" / "scripts" / "orbit.py").read_text(encoding="utf-8")
-        self.assertIn("hasSignInBtn", src)
-        self.assertIn("bard-sidenav", src)
-
-    def test_default_task_mode_and_neon_model_auto_switch(self) -> None:
-        ws = Path(self.tmpdir.name) / "neon-ws"
-        ws.mkdir()
-        self.server.active_model = "Carbon"
-        self.server.available_models = ["Carbon", "Neon"]
-        self.server.reply_queue.append("[VERDICT]: PASS_DONE\n\n## 1. Review Findings\nClean.")
-
-        rc = orbit.main([*self._base_args("conv:task-neon"), "--cwd", str(ws), "--summary", "Default task+neon"])
-        self.assertEqual(rc, orbit.EXIT_PASS_DONE)
-        self.assertEqual(self.server.mode_switches, ["task"])
-        self.assertEqual(self.server.model_switches, ["Neon"])
-        rec = orbit.LockedJsonStore(self.data_dir / "sessions.json").get("conv:task-neon")
-        assert rec is not None
-        self.assertEqual(rec["mode"], "task")
-        self.assertEqual(rec["last_model"], "Neon")
-
-        # --model auto keeps current browser model without switching
-        self.server.active_model = "Carbon"
-        self.server.reply_queue.append("[VERDICT]: PASS_DONE\n\n## 1. Review Findings\nClean.")
-        rc_auto = orbit.main(
-            [*self._base_args("conv:model-auto"), "--cwd", str(ws), "--model", "auto", "--summary", "Keep current model"]
-        )
-        self.assertEqual(rc_auto, orbit.EXIT_PASS_DONE)
-        self.assertEqual(self.server.model_switches, ["Neon"])
-
-        # Unavailable target model warns gracefully without failing
-        err_buf = io.StringIO()
-        self.server.reply_queue.append("[VERDICT]: PASS_DONE\n\n## 1. Review Findings\nClean.")
-        with contextlib.redirect_stderr(err_buf):
-            rc_missing = orbit.main(
-                [
-                    *self._base_args("conv:model-missing"),
-                    "--cwd",
-                    str(ws),
-                    "--model",
-                    "NonExistentModel",
-                    "--summary",
-                    "Missing model graceful warning",
-                ]
-            )
-        self.assertEqual(rc_missing, orbit.EXIT_PASS_DONE)
-        self.assertIn("[MODEL_WARNING]", err_buf.getvalue())
-
-    def test_auto_on_defaults_to_autopilot_preset_and_rebuttal_bypasses_anti_spin(self) -> None:
-        ws = Path(self.tmpdir.name) / "rebuttal-ws"
-        ws.mkdir()
-        rc_auto = orbit.main(
-            ["auto", "on", "--data-dir", str(self.data_dir), "--cwd", str(ws), "--session", "conv:auto-default"]
-        )
-        self.assertEqual(rc_auto, orbit.EXIT_PASS_DONE)
-        cfg = orbit.LockedJsonStore(self.data_dir / "autopilot.json").get("conv:auto-default")
-        assert cfg is not None
-        self.assertEqual(cfg["preset"], "autopilot")
-        self.assertEqual(cfg["mode"], "task")
-        self.assertEqual(cfg["model"], "Neon")
-
-        self.server.reply_queue.extend(
-            [
-                "[VERDICT]: NEEDS_REVISION\n\n## 1. Review Findings\nFalse positive.",
-                "[VERDICT]: PASS_DONE\n\n## 1. Review Findings\nAccepted rebuttal.",
-            ]
-        )
-        rc1 = orbit.main([*self._base_args("conv:reb"), "--cwd", str(ws), "--summary", "Round 1"])
-        self.assertEqual(rc1, orbit.EXIT_NEEDS_REVISION)
-
-        rc_spin = orbit.main([*self._base_args("conv:reb"), "--cwd", str(ws), "--summary", "No changes"])
-        self.assertEqual(rc_spin, orbit.EXIT_NO_CHANGES)
-
-        rc_reb = orbit.main(
-            [*self._base_args("conv:reb"), "--cwd", str(ws), "--rebuttal", "--summary", "Counter-evidence: test proves invariant"]
-        )
-        self.assertEqual(rc_reb, orbit.EXIT_PASS_DONE)
-
-    def test_decision_brief_contains_absolute_orbit_path_and_cwd(self) -> None:
-        ws = Path(self.tmpdir.name) / "brief-ws"
-        ws.mkdir()
-        self.server.reply_queue.append("[VERDICT]: NEEDS_HUMAN_DECISION\n\n## 4. Decision Options & Recommendation\nPick A or B.")
-        rc = orbit.main([*self._base_args("conv:brief-path"), "--cwd", str(ws), "--summary", "Hit fork"])
-        self.assertEqual(rc, orbit.EXIT_NEEDS_HUMAN_DECISION)
-        brief = self.data_dir / "logs" / "conv_brief-path" / "decision-brief.md"
-        txt = brief.read_text(encoding="utf-8")
-        self.assertIn(str(ORBIT_SCRIPT.resolve()), txt)
-        self.assertIn(f'--cwd "{ws.resolve()}"', txt)
-
-    def test_resolve_session_key_is_relative_cross_platform(self) -> None:
-        ws = Path(self.tmpdir.name) / "cross-ws"
-        nested = ws / "packages" / "core"
-        nested.mkdir(parents=True)
-        orbit.LockedJsonStore(self.data_dir / "active_conversations.json").upsert(
-            str(ws.resolve()),
-            {"conversationId": "conv-cross-123"},
-        )
-        orig_env = os.environ.pop("ORBIT_CONVERSATION_ID", None)
+    def test_resolve_session_key_precedence(self) -> None:
+        orig_orbit = os.environ.pop("ORBIT_CONVERSATION_ID", None)
         orig_agy = os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
         try:
-            key = orbit.resolve_session_key(None, nested, "cross-ws", "main", self.data_dir)
-            self.assertEqual(key, "conv:conv-cross-123")
+            self.assertEqual(orbit.resolve_session_key("custom:1", "repo", "main"), "custom:1")
+            self.assertEqual(orbit.resolve_session_key(None, "repo", "main"), "repo:main")
+            os.environ["ANTIGRAVITY_CONVERSATION_ID"] = "agy-456"
+            self.assertEqual(orbit.resolve_session_key(None, "repo", "main"), "conv:agy-456")
+            os.environ["ORBIT_CONVERSATION_ID"] = "orb-123"
+            self.assertEqual(orbit.resolve_session_key(None, "repo", "main"), "conv:orb-123")
         finally:
-            if orig_env is not None:
-                os.environ["ORBIT_CONVERSATION_ID"] = orig_env
+            os.environ.pop("ORBIT_CONVERSATION_ID", None)
+            os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+            if orig_orbit is not None:
+                os.environ["ORBIT_CONVERSATION_ID"] = orig_orbit
             if orig_agy is not None:
                 os.environ["ANTIGRAVITY_CONVERSATION_ID"] = orig_agy
 

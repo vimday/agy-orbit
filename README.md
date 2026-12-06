@@ -4,123 +4,111 @@
 
 [**简体中文文档**](./docs/README.zh-CN.md) | **English**
 
-**Orbit** is a zero-dependency **Antigravity Plugin & Agent Skill** (`/orbit`) that pairs each local coding conversation **1-to-1** with a persistent **Gemini Web (`gemini.google.com` Chat or Task)** thread over native Chrome DevTools Protocol (`127.0.0.1:9222`).
+**Orbit** is a zero-dependency **Antigravity Plugin & Agent Skill** (`/orbit`) that pairs each local coding session **1-to-1** with a persistent **Gemini Web (`gemini.google.com` Task or Chat)** thread over native Chrome DevTools Protocol (`127.0.0.1:9222`).
 
-Instead of burning your Antigravity weekly model quota or AI Studio API credits on deep architectural reviews and multi-round research audits, Orbit drives your signed-in Gemini Web subscription in an isolated Chrome profile—looping autonomously across milestones until work converges (`PASS_DONE`) or reaches a genuine architectural/risk fork (`NEEDS_HUMAN_DECISION`).
+Instead of burning your Antigravity weekly quota or AI Studio API credits on deep architectural reviews and research audits, Orbit lets your local agent use your signed-in Gemini Web subscription as a second brain—uploading local diffs quietly without `git push`, scrubbing secrets pre-flight, and returning clean Markdown until work converges or needs a human decision.
+
+## Prerequisites & One-Time Sign-In
+
+| Requirement | Details |
+| :--- | :--- |
+| **Antigravity** | `agy` CLI, Antigravity App, or Antigravity IDE |
+| **Python 3.9+** | 100% standard library only—no `pip install`, Node.js, or Playwright required |
+| **Chromium Browser** | Google Chrome (136+), Brave, or Edge; Orbit launches an isolated profile at `~/.gemini-task-reviewer` (`127.0.0.1:9222`) so your daily browser stays untouched |
+| **Google Account Sign-In** | Sign into `https://gemini.google.com/app` **once** inside the Reviewer Chrome window (session cookies persist in `~/.gemini-task-reviewer`). Google AI Pro/Ultra unlocks **Task** mode & **Neon**; standard accounts work with `--mode chat --model auto` |
+| **GitHub App (Optional)** | Only needed when using `--context github` on private repos (enable **GitHub** under Gemini **Settings > Connected Apps**). Default `--context auto` sends local diffs/bundles directly with **zero `git push`** |
+| **Proxy / VPN Friendly** | `127.0.0.1:9222` CDP traffic bypasses `HTTP_PROXY`/`HTTPS_PROXY` automatically, while Reviewer Chrome uses your system proxy normally for `gemini.google.com` |
+
+## Installation
+
+### Option 1: One-Prompt Installation (Recommended)
+
+Paste this prompt directly into **Antigravity (`agy` CLI or App)** and it will install and verify everything for you:
+
+```text
+Clone https://github.com/vimday/agy-orbit.git to ~/.local/share/agy-orbit-src, run `agy plugin validate --strict .` and `agy plugin install .`, then run `python3 ~/.gemini/config/plugins/orbit/skills/orbit/scripts/orbit.py --doctor` so I can sign into Google once in the Reviewer Chrome window.
+```
+
+### Option 2: Terminal Commands
+
+```bash
+git clone https://github.com/vimday/agy-orbit.git
+cd agy-orbit
+
+# Validate strictly and install the Antigravity plugin (/orbit)
+agy plugin validate --strict .
+agy plugin install .
+
+# Launch Reviewer Chrome and verify readiness (sign into gemini.google.com once when it opens)
+python3 skills/orbit/scripts/orbit.py --doctor
+```
+
+*(Standalone skill install: `./scripts/install.sh --skill-only`. Optional repo gate hidden via `.git/info/exclude`: `./scripts/install.sh --attach-repo /path/to/repo`. Windows PowerShell: `powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -Plugin`.)*
+
+## Configuration (Mode, Model & Thinking Level)
+
+Nothing is hardcoded—Orbit resolves settings across **4 layered levels** (`CLI flags > Environment variables > <repo>/.orbit.json > ~/.config/agy-orbit/config.json > defaults`):
+
+| Setting | Default | Env Var | Options / Notes |
+| :--- | :--- | :--- | :--- |
+| `--mode` | `task` | `ORBIT_MODE` | `task` (cloud sandbox / deep review) or `chat` (fast interactive chat) |
+| `--model` | `Neon` | `ORBIT_MODEL` | Any model label in Gemini Web's menu (e.g. `Neon`, `Carbon`), or `auto` to keep current |
+| `--thinking` | `auto` | `ORBIT_THINKING` | `auto`, `off`, `low`, `medium`, `high`, `deep`, or a custom UI label |
+| `--context` | `auto` | `ORBIT_CONTEXT` | `auto` (`<=5KB` inline, `>5KB` CDP file upload), `diff`, `upload`, `github`, `none` |
+
+```bash
+# Inspect effective resolved configuration
+python3 skills/orbit/scripts/orbit.py config show
+
+# Persist your preferred defaults globally (or add --scope workspace to save <repo>/.orbit.json)
+python3 skills/orbit/scripts/orbit.py config set --mode task --model Neon --thinking high
+
+# Or override per-project / per-run without touching saved defaults
+python3 skills/orbit/scripts/orbit.py --mode chat --model Carbon --thinking low -m "Quick sanity check"
+```
 
 ## Real Closed-Loop Walkthrough (Sanitized Quantitative Engine Session)
 
 ```text
 [Local agy]  Implemented rolling vwap signal & updated backtest runner (cargo test: 42 passed).
-             ──► Orbit Round 1 (--mode chat --context upload --preset research-audit)
+             ──► Orbit Round 1 (--mode task --model Neon --context auto)
 
-[Gemini Web] [VERDICT]: NEEDS_REVISION
-             ## 1. Review Findings
-             - [Critical] crates/alpha/src/vwap.rs:84 — Window reset uses bar close_ts instead of
+[Gemini Web] - [Critical] crates/alpha/src/vwap.rs:84 — Window reset uses bar close_ts instead of
                arrival_ts, leaking 2-4ms of future tick state across bucket boundaries.
-             - [Minor] Consider renaming BucketAcc -> RollingBucket (stylistic).
+             - [Minor] Consider renaming BucketAcc -> RollingBucket.
 
 [Local agy]  Verified Critical finding (reproduced with synthetic out-of-order tick test);
              fixed timestamp anchor to arrival_ts; skipped stylistic rename to keep diff minimal.
              ──► Orbit Round 2 (same Gemini thread, incremental diff uploaded)
 
-[Gemini Web] [VERDICT]: PASS_CONTINUE
-             ## 3. Next-Step Plan
-             - Run walk-forward validation on the in-sample split and report Sharpe / turnover delta.
+[Gemini Web] Verified arrival_ts fix. Next, run walk-forward validation on the in-sample split
+             and report the Sharpe and turnover delta.
 
-[Local agy]  Completed in-sample walk-forward (+0.18 Sharpe, +4% turnover). Next script step
-             references the locked holdout split and live risk limits.
-             ──► Orbit Round 3 (same Gemini thread)
+[Local agy]  Completed in-sample walk-forward (+0.18 Sharpe, +4% turnover). Next experiment
+             script references the locked holdout split and live turnover caps.
+             ──► Orbit Round 3 (same Gemini thread, --context none)
 
-[Gemini Web] [VERDICT]: NEEDS_HUMAN_DECISION
-             ## 4. Decision Options & Recommendation
-             - Automation halted: the locked holdout split is one-shot and live turnover cap
-               requires operator sign-off.
-             - Option A (Recommended): Freeze parameters now and run single holdout evaluation.
-             - Option B: Add L1 turnover penalty on the in-sample split first before touching holdout.
+[Gemini Web] Stop here and ask the operator before touching the one-shot holdout split:
+             - Option A (Recommended): Freeze hyperparameters now and run single holdout evaluation.
+             - Option B: Add an L1 turnover penalty on the in-sample split first.
 
-[Orbit]      Exit 14 -> Wrote ~/.local/share/agy-orbit/logs/.../decision-brief.md & halted cleanly.
+[Local agy]  Presents Options A / B to the user and waits for sign-off.
 ```
 
-## Key Capabilities
+## Key Architecture Highlights
 
-- **Zero External Dependencies, Proxy-Immune CDP**: 100% Python 3.9+ standard library (`socket` RFC 6455 WebSocket + `ProxyHandler({})` direct `127.0.0.1` HTTP). Works reliably even when Clash, Surge, Mihomo, or corporate `HTTP_PROXY` variables are active.
-- **Four-State Autonomy Protocol**:
-  - `PASS_DONE` (`exit 0`): Converged and verified; deliver to user.
-  - `PASS_CONTINUE` (`exit 20`): Current milestone passed; advance automatically to the next clear low-risk step.
-  - `NEEDS_REVISION` (`exit 10`): Concrete bug or test gap; local agent verifies counter-evidence or fixes and re-submits.
-  - `NEEDS_HUMAN_DECISION` (`exit 14`): Architectural fork or risk boundary; writes a `decision-brief.md` and stops immediately.
-- **Three Context Modes (Zero Forced `git push`)**:
-  - `--context auto` *(default)*: Inline diff when `<= 5KB`, silent CDP file upload (`DOM.setFileInputFiles` + `Page.setInterceptFileChooserDialog` with `orbit-bundle-rNN.md`) when `> 5KB`—respecting *"commit/push only when requested"* rules.
-  - `--context upload`: Always attach full patch & status bundle (including untracked files) as a file in Chat or Task mode.
-  - `--context github`: Let cloud Gemini Task pull an already-pushed GitHub branch (`@GitHub`).
-- **Native Antigravity `Stop` Hook + `conversationId` Isolation**: Optional plugin mode (`agy plugin install ./agy-orbit`) binds 1-to-1 to Antigravity's `conversationId` UUID and enforces `/orbit auto on|off` via a `<50ms` non-blocking `Stop` hook—completely invisible to **Claude Code** and **ChatGPT (Codex)** in shared repositories.
-- **Pre-Flight Secret Scanner, Model Check & Audit Trail**: Blocks private keys, API tokens, `.env*`, `*.pem`, `*.key`, `*.secret`, `keys/*`, `*credentials*.json`, and custom `.orbitignore` globs (see `.orbitignore.example`) with `exit 15` before anything leaves localhost, supports `--dry-run` and `--expect-model`, prevents duplicate-diff empty spins (`exit 16`), and archives clean Markdown transcripts (stripping Thinking drawers and UI chrome).
+- **Pure Transport Primitive, Zero State-Machine Bloat**: Only 3 exit codes (`0` reply returned, `2` browser/CDP/approval pause, `15` secret blocked). `agy` reads clean Markdown directly and decides when to fix, rebut (`--context none`), or escalate.
+- **Zero External Dependencies, Proxy-Immune CDP**: Pure Python 3.9+ standard library (`orbit_lib/` package, `socket` RFC 6455 WebSocket + `ProxyHandler({})` direct `127.0.0.1` HTTP). Resilient when Clash, Surge, Mihomo, or corporate `HTTP_PROXY` variables are active.
+- **Silent CDP File Upload (Zero Forced `git push`)**: `--context auto` packages status, diff stat, unified diff (including untracked files), and message into `orbit-bundle-rNN.md` when `>5KB` and uploads it silently via `DOM.setFileInputFiles` + `Page.setInterceptFileChooserDialog`.
+- **Pre-Flight Secret Scanner & `--redact`**: Blocks `.env*`, `*.pem`, `*.key`, `*.secret`, `keys/*`, `*credentials*.json`, API tokens, and custom `.orbitignore` globs (`exit 15`); `--redact` physically strips matched sensitive file diffs and masks inline secrets.
+- **1-to-1 Session Binding & Live DOM Tools**: Binds `ANTIGRAVITY_CONVERSATION_ID` (or `<repo>:<branch>`) to its `gemini.google.com/app/<id>` tab, strips Gemini thinking drawers and UI chrome cleanly, and includes privacy-filtered `--inspect-dom` diagnostics.
 
-## Installation
+## Quality & Tests
 
 ```bash
-git clone https://github.com/vimday/agy-orbit.git
-cd agy-orbit
-```
-
-### Option A: Native Antigravity Plugin (Includes `/orbit` Skill + `Stop` Hook Autopilot)
-
-```bash
-# Validate manifest, hooks, and skill structure strictly
-agy plugin validate --strict .
-
-# Install into Antigravity App, CLI, and IDE
-agy plugin install .
-```
-
-*(Or run `./scripts/install.sh --plugin` on macOS/Linux, `powershell -File .\scripts\install.ps1 -Plugin` on Windows.)*
-
-### Option B: Standalone `/orbit` Skill Only (or Shared-Repo `GEMINI.md` Gate)
-
-```bash
-# Install only ~/.gemini/config/skills/orbit
-./scripts/install.sh --skill-only
-
-# Optional: attach a zero-push GEMINI.md gate hidden in git's info/exclude (worktree-safe)
-./scripts/install.sh --attach-repo /path/to/shared-repo
-```
-
-## One-Time Browser Setup
-
-```bash
-python3 skills/orbit/scripts/orbit.py --doctor
-```
-
-1. Automatically launches a dedicated Chrome instance on `127.0.0.1:9222` with `--user-data-dir=~/.gemini-task-reviewer` (required by Chrome 136+ security policy; isolated from your daily browser).
-2. Sign into `https://gemini.google.com/app` once in that window (pick **Gemini 4 Neon** or **Carbon**, and connect **GitHub** under Connected Apps if using `--context github`).
-3. Minimize the Reviewer Chrome window.
-
-## Everyday Commands
-
-```bash
-# Verify Reviewer Chrome and active Gemini model
-python3 skills/orbit/scripts/orbit.py --doctor --expect-model "Neon"
-
-# Enable Stop-hook autopilot for the current Antigravity session (defaults: --mode task --model Neon --preset autopilot)
-python3 skills/orbit/scripts/orbit.py auto on
-
-# Run a single review or research audit (defaults: --mode task --model Neon; override with --mode chat --model auto)
-python3 skills/orbit/scripts/orbit.py --preset code-review --lang en --summary "Added backpressure queue"
-
-# Preview outgoing prompt & secret scan without touching Chrome
-python3 skills/orbit/scripts/orbit.py --dry-run --summary "Check payload"
-
-# Resume after a NEEDS_HUMAN_DECISION pause
-python3 skills/orbit/scripts/orbit.py --decision "Adopt Option B" --summary "Resuming with Option B"
-
-# Inspect live DOM selectors if Gemini Web updates its UI
-python3 skills/orbit/scripts/orbit.py --inspect-dom
-```
-
-## Running Tests
-
-```bash
+ruff check .
+ruff format --check .
+mypy skills/orbit/scripts tests
 HTTP_PROXY=http://127.0.0.1:1 HTTPS_PROXY=http://127.0.0.1:1 python3 -m unittest discover -s tests -v
 ```
 

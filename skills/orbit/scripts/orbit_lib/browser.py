@@ -1,0 +1,725 @@
+"""Gemini Web DOM inspection, mode/model/thinking selection, upload, submission, and polling."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from .cdp import CDPError, CDPSession
+from .constants import GEMINI_APP_URL, THINKING_LEVEL_ALIASES
+
+
+def inspect_page_state(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract clean Markdown response text, auth state, active model, and generation indicators."""
+    js = f"""
+    (() => {{
+      const cfg = {json.dumps(selectors)};
+      const isVisible = (el) => {{
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      }};
+      const pickVisible = (sels) => {{
+        for (const sel of sels) {{
+          for (const n of document.querySelectorAll(sel)) {{
+            if (isVisible(n)) return n;
+          }}
+        }}
+        return null;
+      }};
+
+      const isInsideExcluded = (node, root) => {{
+        let cur = node;
+        while (cur && cur !== root) {{
+          if (cur.nodeType === 1) {{
+            for (const tSel of cfg.thought_containers) {{
+              if (cur.matches && cur.matches(tSel)) return true;
+            }}
+            const tag = cur.tagName.toLowerCase();
+            if (tag === "button" || tag === "svg" || tag === "style" || tag === "script") return true;
+            const cls = (cur.className || "").toString().toLowerCase();
+            if (cls.includes("code-block-decoration") || cls.includes("copy-button")) return true;
+          }}
+          cur = cur.parentNode;
+        }}
+        return false;
+      }};
+
+      const extractCleanMarkdown = (root) => {{
+        const out = [];
+        const walk = (node) => {{
+          if (!node || isInsideExcluded(node, root)) return;
+          if (node.nodeType === 3) {{
+            out.push(node.nodeValue || "");
+            return;
+          }}
+          if (node.nodeType !== 1) return;
+          const tag = node.tagName.toLowerCase();
+          if (tag === "pre") {{
+            const codeEl = node.querySelector("code");
+            const cls = codeEl ? (codeEl.className || "") : "";
+            const langMatch = cls.match(/language-([a-zA-Z0-9_+-]+)/);
+            const lang = langMatch ? langMatch[1] : "";
+            const codeText = (codeEl || node).textContent || "";
+            out.push("\\n```" + lang + "\\n" + codeText.replace(/\\n+$/, "") + "\\n```\\n");
+            return;
+          }}
+          if (tag === "code") {{
+            out.push("`" + (node.textContent || "") + "`");
+            return;
+          }}
+          if (tag === "br") {{
+            out.push("\\n");
+            return;
+          }}
+          if (/^h[1-6]$/.test(tag)) {{
+            const level = parseInt(tag[1], 10);
+            out.push("\\n" + "#".repeat(level) + " ");
+            for (const c of node.childNodes) walk(c);
+            out.push("\\n");
+            return;
+          }}
+          if (tag === "li") {{
+            out.push("\\n- ");
+            for (const c of node.childNodes) walk(c);
+            return;
+          }}
+          if (tag === "table") {{
+            const rows = Array.from(node.querySelectorAll("tr"));
+            const mdRows = [];
+            let headerEmitted = false;
+            for (const tr of rows) {{
+              const cells = Array.from(tr.querySelectorAll("th, td")).map(c =>
+                (c.innerText || c.textContent || "").trim().replace(/\\s+/g, " ").replace(/\\|/g, "\\\\|")
+              );
+              if (cells.length === 0) continue;
+              mdRows.push("| " + cells.join(" | ") + " |");
+              if (!headerEmitted) {{
+                mdRows.push("| " + cells.map(() => "---").join(" | ") + " |");
+                headerEmitted = true;
+              }}
+            }}
+            if (mdRows.length > 0) {{
+              out.push("\\n" + mdRows.join("\\n") + "\\n");
+            }}
+            return;
+          }}
+          const blockTags = new Set(["p", "div", "section", "article", "blockquote", "tr"]);
+          const skipLeadingNewline = tag === "p" && node.parentNode && node.parentNode.tagName &&
+            node.parentNode.tagName.toLowerCase() === "li";
+          if (blockTags.has(tag) && !skipLeadingNewline) out.push("\\n");
+          for (const c of node.childNodes) walk(c);
+          if (blockTags.has(tag)) out.push("\\n");
+        }};
+        walk(root);
+        const joined = out.join("").replace(/\\n{{3,}}/g, "\\n\\n").trim();
+        return joined || (root.innerText || "").trim();
+      }};
+
+      const href = location.href;
+      const bodyText = document.body ? document.body.innerText : "";
+      const hasSignInBtn = Array.from(
+        document.querySelectorAll("button, a[role='button'], a[href*='ServiceLogin']")
+      ).some(el => {{
+        if (!isVisible(el)) return false;
+        const txt = (el.innerText || "").trim();
+        return /^(Sign in|登录|登入|ログイン)$/i.test(txt);
+      }});
+      const signedOut = href.includes("accounts.google.com") ||
+        hasSignInBtn ||
+        /Sign in to continue|登录以继续|ログインして続行/.test(bodyText.slice(0, 1500));
+
+      const composer = pickVisible(cfg.composer);
+      const stopBtn = pickVisible(cfg.stop_button);
+      const progressNode = pickVisible(cfg.progress_indicators);
+      let activeModel = "";
+      for (const sel of (cfg.model_selector || [])) {{
+        for (const el of document.querySelectorAll(sel)) {{
+          if (!isVisible(el)) continue;
+          const txt = (el.innerText || el.getAttribute("aria-label") || "").trim().replace(/\\s+/g, " ");
+          if (txt && txt.length <= 60) {{
+            activeModel = txt;
+            break;
+          }}
+        }}
+        if (activeModel) break;
+      }}
+
+      let responses = [];
+      for (const sel of cfg.response_containers) {{
+        const found = Array.from(document.querySelectorAll(sel))
+          .filter(el => !el.closest('user-query, [data-message-author-role="user"]'))
+          .map(el => extractCleanMarkdown(el))
+          .filter(Boolean);
+        if (found.length > 0) {{
+          responses = found;
+          break;
+        }}
+      }}
+
+      const buttons = Array.from(document.querySelectorAll("button, [role='button'], [role='tab'], [role='radio']"));
+      let approvalPrompt = null;
+      for (const b of buttons) {{
+        if (!isVisible(b)) continue;
+        const label = ((b.innerText || "") + " " + (b.getAttribute("aria-label") || "")).trim();
+        for (const kw of cfg.approval_keywords) {{
+          if (label && label.toLowerCase().includes(kw.toLowerCase())) {{
+            approvalPrompt = kw;
+            break;
+          }}
+        }}
+        if (approvalPrompt) break;
+      }}
+
+      let errorBanner = null;
+      const recentTail = bodyText.slice(-2000);
+      for (const errKw of cfg.error_banners) {{
+        if (recentTail.toLowerCase().includes(errKw.toLowerCase())) {{
+          errorBanner = errKw;
+          break;
+        }}
+      }}
+
+      return {{
+        href,
+        signedOut,
+        hasComposer: Boolean(composer),
+        isGenerating: Boolean(stopBtn) || Boolean(progressNode),
+        hasStopButton: Boolean(stopBtn),
+        hasProgress: Boolean(progressNode),
+        responseCount: responses.length,
+        lastResponse: responses.length > 0 ? responses[responses.length - 1] : "",
+        activeModel,
+        approvalPrompt,
+        errorBanner
+      }};
+    }})()
+    """
+    state = cdp.eval_js(js)
+    if not isinstance(state, dict):
+        raise CDPError(f"Unexpected page state payload: {state}")
+    return state
+
+
+def inspect_dom_diagnostics(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[str, Any]:
+    """Return privacy-safe selector probe metrics excluding sidebar conversation titles."""
+    js = f"""
+    (() => {{
+      const cfg = {json.dumps(selectors)};
+      const probe = (sels) => sels.map(sel => ({{
+        selector: sel,
+        totalMatches: document.querySelectorAll(sel).length,
+        visibleMatches: Array.from(document.querySelectorAll(sel)).filter(el => {{
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        }}).length
+      }}));
+      const fileInputs = document.querySelectorAll('input[type="file"]').length;
+      let activeModel = "";
+      for (const sel of (cfg.model_selector || [])) {{
+        for (const el of document.querySelectorAll(sel)) {{
+          const r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) continue;
+          const txt = (el.innerText || el.getAttribute("aria-label") || "").trim().replace(/\\s+/g, " ");
+          if (txt && txt.length <= 60) {{
+            activeModel = txt;
+            break;
+          }}
+        }}
+        if (activeModel) break;
+      }}
+      const visibleButtons = Array.from(document.querySelectorAll("button"))
+        .filter(b => b.getBoundingClientRect().width > 0)
+        .filter(b => !b.closest('bard-sidenav, side-navigation-content, [role="navigation"], nav, aside'))
+        .slice(0, 25)
+        .map(b => ({{
+          className: (b.className || "").toString().slice(0, 60),
+          ariaLabel: (b.getAttribute("aria-label") || "").slice(0, 50),
+          dataTestId: (b.getAttribute("data-testid") || "").slice(0, 50),
+          textPreview: (b.innerText || "").trim().slice(0, 30)
+        }}));
+      return {{
+        pathPattern: location.pathname.replace(/\\/app\\/[a-zA-Z0-9_-]+/, "/app/<REDACTED_THREAD_ID>"),
+        composerProbes: probe(cfg.composer),
+        sendButtonProbes: probe(cfg.send_button),
+        stopButtonProbes: probe(cfg.stop_button),
+        responseProbes: probe(cfg.response_containers),
+        thinkingProbes: probe(cfg.thinking_selector || []),
+        activeModel,
+        fileInputCount: fileInputs,
+        visibleButtonsSample: visibleButtons
+      }};
+    }})()
+    """
+    res = cdp.eval_js(js)
+    return res if isinstance(res, dict) else {}
+
+
+def wait_for_composer(cdp: CDPSession, selectors: Dict[str, Any], timeout: float = 30.0) -> Dict[str, Any]:
+    """Wait for signed-in Gemini Web composer to become ready."""
+    deadline = time.monotonic() + timeout
+    last_state: Dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        last_state = inspect_page_state(cdp, selectors)
+        if last_state.get("signedOut"):
+            raise CDPError(
+                "Dedicated Reviewer Chrome is not signed into Google. "
+                "Sign into https://gemini.google.com/app once in the Reviewer Chrome window."
+            )
+        if last_state.get("hasComposer"):
+            return last_state
+        time.sleep(0.5)
+    raise CDPError(f"Timed out waiting for Gemini composer at {last_state.get('href', GEMINI_APP_URL)}")
+
+
+def switch_gemini_mode(cdp: CDPSession, selectors: Dict[str, Any], mode: str) -> bool:
+    """Switch Gemini Web segmented mode toggle ('task' or 'chat')."""
+    keywords = selectors["task_toggle_keywords"] if mode == "task" else selectors["chat_toggle_keywords"]
+    js = f"""
+    (() => {{
+      const kws = {json.dumps(keywords)}.map(s => s.toLowerCase());
+      const candidates = Array.from(
+        document.querySelectorAll("button, [role='tab'], [role='radio'], mat-button-toggle button")
+      );
+      for (const el of candidates) {{
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) continue;
+        const text = (el.innerText || "").trim().toLowerCase();
+        const aria = (el.getAttribute("aria-label") || "").trim().toLowerCase();
+        if (kws.some(k => text === k || aria === k || aria.includes(k))) {{
+          const pressed = el.getAttribute("aria-pressed") === "true" ||
+                          el.getAttribute("aria-selected") === "true" ||
+                          el.classList.contains("mat-button-toggle-checked");
+          if (!pressed) el.click();
+          return true;
+        }}
+      }}
+      return false;
+    }})()
+    """
+    result = bool(cdp.eval_js(js))
+    if result:
+        time.sleep(0.6)
+    return result
+
+
+def _click_dropdown_item(
+    cdp: CDPSession,
+    item_selectors: List[str],
+    keywords: List[str],
+) -> str:
+    pick_js = f"""
+    (() => {{
+      const kws = {json.dumps([k.lower() for k in keywords])};
+      const itemSels = {json.dumps(item_selectors)};
+      const seen = new Set();
+      const matches = [];
+      for (const sel of itemSels) {{
+        for (const el of document.querySelectorAll(sel)) {{
+          if (seen.has(el)) continue;
+          seen.add(el);
+          if (el.closest('bard-sidenav, side-navigation-content, [role="navigation"], nav, aside')) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) continue;
+          const txt = (el.innerText || "").trim().replace(/\\s+/g, " ");
+          const aria = (el.getAttribute("aria-label") || "").trim().replace(/\\s+/g, " ");
+          const combined = (txt + " " + aria).toLowerCase();
+          if (kws.some(k => combined.includes(k))) {{
+            matches.push({{ el, score: (txt || aria).length }});
+          }}
+        }}
+      }}
+      if (matches.length === 0) return "";
+      matches.sort((a, b) => a.score - b.score);
+      const chosen = matches[0].el;
+      chosen.click();
+      return (chosen.innerText || chosen.getAttribute("aria-label") || "").trim();
+    }})()
+    """
+    return str(cdp.eval_js(pick_js) or "")
+
+
+def _dismiss_overlay(cdp: CDPSession) -> None:
+    cdp.call(
+        "Input.dispatchKeyEvent",
+        {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27},
+    )
+    cdp.call(
+        "Input.dispatchKeyEvent",
+        {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27},
+    )
+
+
+def switch_gemini_model(cdp: CDPSession, selectors: Dict[str, Any], target_model: str) -> Tuple[bool, str]:
+    """Select target_model (e.g., 'Neon') in Gemini Web's model dropdown if not already active."""
+    wanted = (target_model or "").strip()
+    if not wanted or wanted.lower() in ("auto", "default", "none"):
+        return True, ""
+
+    cur_state = inspect_page_state(cdp, selectors)
+    cur_model = str(cur_state.get("activeModel") or "")
+    if cur_model and wanted.lower() in cur_model.lower():
+        return True, cur_model
+
+    open_menu_js = f"""
+    (() => {{
+      for (const sel of {json.dumps(selectors.get("model_selector", []))}) {{
+        for (const el of document.querySelectorAll(sel)) {{
+          const r = el.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) {{
+            el.click();
+            return true;
+          }}
+        }}
+      }}
+      return false;
+    }})()
+    """
+    if not cdp.eval_js(open_menu_js):
+        return False, cur_model
+
+    time.sleep(0.45)
+    clicked_label = _click_dropdown_item(cdp, selectors.get("model_menu_items", []), [wanted])
+    if not clicked_label:
+        _dismiss_overlay(cdp)
+        return False, cur_model
+
+    time.sleep(0.5)
+    new_state = inspect_page_state(cdp, selectors)
+    new_model = str(new_state.get("activeModel") or clicked_label)
+    return (wanted.lower() in new_model.lower()), new_model
+
+
+def switch_thinking_level(
+    cdp: CDPSession,
+    selectors: Dict[str, Any],
+    thinking_level: str,
+) -> Tuple[bool, str]:
+    """Select reasoning/thinking tier if exposed by the active Gemini Web UI/model."""
+    wanted = (thinking_level or "").strip()
+    if not wanted or wanted.lower() in ("auto", "default", "none"):
+        return True, "auto"
+
+    keywords = THINKING_LEVEL_ALIASES.get(wanted.lower(), [wanted])
+    open_thinking_js = f"""
+    (() => {{
+      for (const sel of {json.dumps(selectors.get("thinking_selector", []))}) {{
+        for (const el of document.querySelectorAll(sel)) {{
+          if (el.closest('bard-sidenav, side-navigation-content, [role="navigation"], nav, aside')) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) {{
+            el.click();
+            return true;
+          }}
+        }}
+      }}
+      return false;
+    }})()
+    """
+    if not cdp.eval_js(open_thinking_js):
+        return False, ""
+
+    time.sleep(0.4)
+    clicked_label = _click_dropdown_item(
+        cdp,
+        selectors.get("thinking_menu_items", selectors.get("model_menu_items", [])),
+        keywords,
+    )
+    if not clicked_label:
+        _dismiss_overlay(cdp)
+        return False, ""
+
+    time.sleep(0.4)
+    return True, clicked_label
+
+
+def upload_attachment_via_cdp(
+    cdp: CDPSession,
+    selectors: Dict[str, Any],
+    file_path: Path,
+) -> bool:
+    """Attach a local file via Shadow-DOM query or Page.setInterceptFileChooserDialog."""
+    resolved_file = str(file_path.resolve())
+    cdp.call("DOM.enable")
+    try:
+        doc = cdp.call("DOM.getDocument", {"depth": -1, "pierce": True})
+    except CDPError:
+        doc = cdp.call("DOM.getDocument", {"depth": 1})
+    root_id = doc.get("root", {}).get("nodeId")
+    if not root_id:
+        return False
+
+    q = cdp.call("DOM.querySelector", {"nodeId": root_id, "selector": 'input[type="file"]'})
+    node_id = q.get("nodeId", 0)
+    if node_id:
+        cdp.call("DOM.setFileInputFiles", {"nodeId": node_id, "files": [resolved_file]})
+        time.sleep(1.0)
+        return True
+
+    intercepted = False
+    try:
+        try:
+            cdp.call("Page.setInterceptFileChooserDialog", {"enabled": True})
+            intercepted = True
+        except CDPError:
+            intercepted = False
+
+        click_trigger_js = f"""
+        (() => {{
+          for (const sel of {json.dumps(selectors.get("upload_menu_triggers", []))}) {{
+            for (const btn of document.querySelectorAll(sel)) {{
+              const r = btn.getBoundingClientRect();
+              if (r.width > 0 && r.height > 0) {{ btn.click(); return true; }}
+            }}
+          }}
+          return false;
+        }})()
+        """
+        if cdp.eval_js(click_trigger_js):
+            time.sleep(0.35)
+            click_item_js = f"""
+            (() => {{
+              const items = {json.dumps(selectors.get("upload_menu_items", []))}.map(s => s.toLowerCase());
+              const nodes = Array.from(
+                document.querySelectorAll("button, [role='menuitem'], [role='option'], mat-list-item")
+              );
+              for (const n of nodes) {{
+                const r = n.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) continue;
+                const txt = ((n.innerText || "") + " " + (n.getAttribute("aria-label") || ""))
+                  .trim().toLowerCase();
+                if (items.some(it => txt.includes(it))) {{
+                  n.click();
+                  return true;
+                }}
+              }}
+              return false;
+            }})()
+            """
+            cdp.eval_js(click_item_js)
+
+        if intercepted:
+            ev = cdp.wait_for_event("Page.fileChooserOpened", timeout=3.0)
+            if isinstance(ev, dict) and ev.get("backendNodeId"):
+                cdp.call(
+                    "DOM.setFileInputFiles",
+                    {"backendNodeId": ev["backendNodeId"], "files": [resolved_file]},
+                )
+                time.sleep(1.0)
+                return True
+
+        try:
+            doc = cdp.call("DOM.getDocument", {"depth": -1, "pierce": True})
+        except CDPError:
+            doc = cdp.call("DOM.getDocument", {"depth": 1})
+        root_id = doc.get("root", {}).get("nodeId", 0)
+        if root_id:
+            q = cdp.call("DOM.querySelector", {"nodeId": root_id, "selector": 'input[type="file"]'})
+            node_id = q.get("nodeId", 0)
+            if node_id:
+                cdp.call("DOM.setFileInputFiles", {"nodeId": node_id, "files": [resolved_file]})
+                time.sleep(1.0)
+                return True
+        return False
+    finally:
+        if intercepted:
+            with contextlib.suppress(CDPError):
+                cdp.call("Page.setInterceptFileChooserDialog", {"enabled": False})
+
+
+def submit_prompt(cdp: CDPSession, selectors: Dict[str, Any], prompt_text: str) -> None:
+    """Focus composer, inject prompt text atomically or via Input.insertText, and submit."""
+    focus_js = f"""
+    (() => {{
+      const sels = {json.dumps(selectors["composer"])};
+      for (const sel of sels) {{
+        for (const el of document.querySelectorAll(sel)) {{
+          const rect = el.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0) {{
+            el.focus();
+            const selObj = window.getSelection();
+            if (selObj) {{
+              selObj.selectAllChildren(el);
+              selObj.deleteFromDocument();
+            }}
+            return true;
+          }}
+        }}
+      }}
+      return false;
+    }})()
+    """
+    if not cdp.eval_js(focus_js):
+        raise CDPError("Could not focus Gemini prompt editor")
+
+    exec_insert_js = f"""
+    (() => {{
+      const sels = {json.dumps(selectors["composer"])};
+      const text = {json.dumps(prompt_text)};
+      for (const sel of sels) {{
+        for (const el of document.querySelectorAll(sel)) {{
+          const rect = el.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0) {{
+            el.focus();
+            const ok = document.execCommand && document.execCommand("insertText", false, text);
+            if (!ok) return false;
+            const actualLen = (el.innerText || "").trim().length;
+            const expectedMin = Math.min(20, Math.floor(text.trim().length * 0.5));
+            return actualLen >= expectedMin;
+          }}
+        }}
+      }}
+      return false;
+    }})()
+    """
+    injected_atomically = False
+    try:
+        injected_atomically = bool(cdp.eval_js(exec_insert_js))
+    except CDPError:
+        injected_atomically = False
+
+    if not injected_atomically:
+        lines = prompt_text.split("\n")
+        if len(lines) <= 60:
+            for idx, line in enumerate(lines):
+                if line:
+                    cdp.call("Input.insertText", {"text": line})
+                if idx < len(lines) - 1:
+                    cdp.call(
+                        "Input.dispatchKeyEvent",
+                        {
+                            "type": "keyDown",
+                            "modifiers": 8,
+                            "key": "Enter",
+                            "code": "Enter",
+                            "windowsVirtualKeyCode": 13,
+                        },
+                    )
+                    cdp.call(
+                        "Input.dispatchKeyEvent",
+                        {
+                            "type": "keyUp",
+                            "modifiers": 8,
+                            "key": "Enter",
+                            "code": "Enter",
+                            "windowsVirtualKeyCode": 13,
+                        },
+                    )
+        else:
+            chunk_size = 20
+            for idx in range(0, len(lines), chunk_size):
+                chunk_text = "\n".join(lines[idx : idx + chunk_size])
+                if chunk_text:
+                    cdp.call("Input.insertText", {"text": chunk_text})
+                if idx + chunk_size < len(lines):
+                    cdp.call(
+                        "Input.dispatchKeyEvent",
+                        {
+                            "type": "keyDown",
+                            "modifiers": 8,
+                            "key": "Enter",
+                            "code": "Enter",
+                            "windowsVirtualKeyCode": 13,
+                        },
+                    )
+                    cdp.call(
+                        "Input.dispatchKeyEvent",
+                        {
+                            "type": "keyUp",
+                            "modifiers": 8,
+                            "key": "Enter",
+                            "code": "Enter",
+                            "windowsVirtualKeyCode": 13,
+                        },
+                    )
+    time.sleep(0.4)
+
+    click_send_js = f"""
+    (() => {{
+      const sels = {json.dumps(selectors["send_button"])};
+      for (const sel of sels) {{
+        for (const btn of document.querySelectorAll(sel)) {{
+          const rect = btn.getBoundingClientRect();
+          const disabled = btn.disabled || btn.getAttribute("aria-disabled") === "true";
+          if (rect.width > 0 && rect.height > 0 && !disabled) {{
+            btn.click();
+            return true;
+          }}
+        }}
+      }}
+      return false;
+    }})()
+    """
+    if not cdp.eval_js(click_send_js):
+        cdp.call(
+            "Input.dispatchKeyEvent",
+            {"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13},
+        )
+        cdp.call(
+            "Input.dispatchKeyEvent",
+            {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13},
+        )
+
+
+def poll_for_response(
+    cdp: CDPSession,
+    selectors: Dict[str, Any],
+    *,
+    baseline_count: int,
+    baseline_last_text: str,
+    mode: str,
+    timeout_sec: float,
+    poll_interval: float = 2.0,
+) -> Tuple[str, str, Optional[str], Optional[str]]:
+    """Poll Gemini Web until generation completes or approval/error banner triggers."""
+    stable_needed = 5 if mode == "task" else 2
+
+    stable_ticks = 0
+    last_candidate = ""
+    current_href = GEMINI_APP_URL
+    deadline = time.monotonic() + timeout_sec
+
+    time.sleep(min(1.5, poll_interval * 2))
+
+    while time.monotonic() < deadline:
+        state = inspect_page_state(cdp, selectors)
+        current_href = str(state.get("href") or current_href)
+
+        if state.get("approvalPrompt"):
+            return (
+                str(state.get("lastResponse", "")),
+                current_href,
+                str(state["approvalPrompt"]),
+                None,
+            )
+
+        count = int(state.get("responseCount", 0))
+        latest = str(state.get("lastResponse") or "").strip()
+        is_generating = bool(state.get("isGenerating"))
+        err_banner = state.get("errorBanner")
+
+        has_new_output = bool(latest) and (count > baseline_count or latest != baseline_last_text.strip())
+
+        if err_banner and not is_generating and not has_new_output:
+            return latest, current_href, None, str(err_banner)
+
+        if has_new_output and not is_generating:
+            if latest == last_candidate:
+                stable_ticks += 1
+                if stable_ticks >= stable_needed:
+                    return latest, current_href, None, (str(err_banner) if err_banner else None)
+            else:
+                last_candidate = latest
+                stable_ticks = 1
+        else:
+            if latest:
+                last_candidate = latest
+            stable_ticks = 0
+
+        time.sleep(poll_interval)
+
+    raise CDPError(
+        f"Timed out after {int(timeout_sec)}s waiting for Gemini {mode} response at {current_href}"
+    )
