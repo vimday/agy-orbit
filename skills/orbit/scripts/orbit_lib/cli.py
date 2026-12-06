@@ -240,7 +240,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.reset_session:
         removed = store.delete(session_key)
         print(f"Session '{session_key}' reset (existed={removed}).")
-        if not (args.message or args.message_file or not sys.stdin.isatty()):
+        if not (args.message or args.message_file):
             return EXIT_OK
 
     try:
@@ -360,7 +360,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 baseline_count = max(0, baseline_count - 1)
                 baseline_last = ""
             else:
-                if is_new_thread and browser.switch_gemini_mode(cdp, selectors, cfg.mode):
+                if is_new_thread:
+                    if not browser.switch_gemini_mode(cdp, selectors, cfg.mode):
+                        print(
+                            f"[MODE_WARNING]: Could not switch Gemini web mode to '{cfg.mode}' "
+                            "(mode toggle not found or did not activate).",
+                            file=sys.stderr,
+                        )
                     pre_state = browser.inspect_page_state(cdp, selectors)
                     baseline_count = int(pre_state.get("responseCount", 0))
                     baseline_last = str(pre_state.get("lastResponse") or "")
@@ -390,6 +396,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     else:
                         applied_thinking = think_label
 
+                if not pre_state.get("activeModel"):
+                    pre_state = browser.inspect_page_state(cdp, selectors)
                 active_model = str(pre_state.get("activeModel") or "")
                 if cfg.expect_model and active_model and cfg.expect_model.lower() not in active_model.lower():
                     print(

@@ -59,6 +59,10 @@ class MockCDPServer:
         self.thinking_switches: List[str] = []
         self.available_models: List[str] = ["Carbon", "Neon"]
         self.available_thinking: List[str] = ["Low", "High", "Deep Think"]
+        self.hydrate_after: int = 0
+        self._state_polls: int = 0
+        self.mode_toggle_present: bool = True
+        self.active_mode: str = "chat"
         self._open_menu_kind: str = ""
 
         self._ws_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -298,6 +302,8 @@ class MockCDPServer:
                 "fileInputCount": 1 if self.query_selector_node_id else 0,
             }
         if "hasComposer" in expr and "responseCount" in expr:
+            self._state_polls += 1
+            hydrated = self._state_polls > self.hydrate_after
             resps: List[str] = tab["_responses"]
             return {
                 "href": tab["url"],
@@ -308,16 +314,26 @@ class MockCDPServer:
                 "hasProgress": False,
                 "responseCount": len(resps),
                 "lastResponse": resps[-1] if resps else "",
-                "activeModel": self.active_model,
+                "activeModel": self.active_model if hydrated else "",
                 "approvalPrompt": self.approval_keyword,
                 "errorBanner": self.error_banner,
             }
         if ("Upload" in expr and "aria-label" in expr) or "Upload files" in expr:
             return True
         if "mat-button-toggle" in expr:
-            self.mode_switches.append("task" if '"Task"' in expr else "chat")
-            return True
+            if self._state_polls <= self.hydrate_after or not self.mode_toggle_present:
+                return "not_found"
+            want_mode = "task" if '"Task"' in expr else "chat"
+            if self.active_mode == want_mode:
+                return "already"
+            if "el.click()" in expr:
+                self.active_mode = want_mode
+                self.mode_switches.append(want_mode)
+                return "clicked"
+            return "inactive"
         if "bard-mode-menu-button" in expr:
+            if self._state_polls <= self.hydrate_after:
+                return False
             self._open_menu_kind = "model"
             return True
         if "thinking" in expr and "reasoning" in expr:
@@ -732,6 +748,40 @@ class OrbitTests(unittest.TestCase):
         self.assertEqual(rc_missing, orbit.EXIT_OK)
         self.assertIn("[MODEL_WARNING]", err_buf.getvalue())
 
+    def test_delayed_angular_hydration_switches_task_and_neon(self) -> None:
+        ws = Path(self.tmpdir.name) / "hydrate-ws"
+        ws.mkdir()
+        self.server.hydrate_after = 3
+        self.server.active_model = "Carbon"
+        self.server.active_mode = "chat"
+        self.server.available_models = ["Carbon", "Neon"]
+        self.server.reply_queue.append("Hydrated task+neon reply.")
+
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc = orbit.main([*self._base_args("conv:hydrate"), "--cwd", str(ws), "-m", "Hydration race test"])
+        self.assertEqual(rc, orbit.EXIT_OK)
+        self.assertEqual(self.server.mode_switches, ["task"])
+        self.assertEqual(self.server.model_switches, ["Neon"])
+        self.assertNotIn("[MODE_WARNING]", err_buf.getvalue())
+        self.assertNotIn("[MODEL_WARNING]", err_buf.getvalue())
+        rec = orbit.LockedJsonStore(self.data_dir / "sessions.json").get("conv:hydrate")
+        assert rec is not None
+        self.assertEqual(rec["mode"], "task")
+        self.assertEqual(rec["last_model"], "Neon")
+
+        # Missing mode toggle emits [MODE_WARNING] gracefully without failing
+        self.server.mode_toggle_present = False
+        self.server.hydrate_after = 0
+        self.server.reply_queue.append("No toggle fallback.")
+        err_warn = io.StringIO()
+        with contextlib.redirect_stderr(err_warn):
+            rc2 = orbit.main(
+                [*self._base_args("conv:no-toggle"), "--cwd", str(ws), "-m", "Missing toggle check"]
+            )
+        self.assertEqual(rc2, orbit.EXIT_OK)
+        self.assertIn("[MODE_WARNING]", err_warn.getvalue())
+
     def test_layered_config_precedence_and_config_cli(self) -> None:
         ws = Path(self.tmpdir.name) / "cfg-ws"
         sub = ws / "sub"
@@ -830,7 +880,7 @@ class OrbitTests(unittest.TestCase):
     def test_plugin_manifest_and_skill_md_strict_compliance(self) -> None:
         manifest = json.loads(PLUGIN_JSON.read_text(encoding="utf-8"))
         self.assertEqual(manifest["name"], "orbit")
-        self.assertEqual(manifest["version"], "2.0.0")
+        self.assertEqual(manifest["version"], "2.0.1")
         self.assertFalse(manifest["name"].startswith(("antigravity", "gemini", "claude", "cursor")))
         self.assertFalse(
             manifest["displayName"].lower().startswith(("antigravity", "gemini", "claude", "cursor"))

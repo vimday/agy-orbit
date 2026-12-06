@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "orbit",
   "displayName": "Orbit",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Closed-loop dual-engine collaboration bridging Antigravity (agy) 1-to-1 with Gemini Web (Chat & Task) over local Chrome CDP.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

@@ -257,8 +257,13 @@ def inspect_dom_diagnostics(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[
     return res if isinstance(res, dict) else {}
 
 
-def wait_for_composer(cdp: CDPSession, selectors: Dict[str, Any], timeout: float = 30.0) -> Dict[str, Any]:
-    """Wait for signed-in Gemini Web composer to become ready."""
+def wait_for_composer(
+    cdp: CDPSession,
+    selectors: Dict[str, Any],
+    timeout: float = 30.0,
+    toolbar_wait: float = 4.0,
+) -> Dict[str, Any]:
+    """Wait for signed-in Gemini Web composer and initial toolbar controls to become ready."""
     deadline = time.monotonic() + timeout
     last_state: Dict[str, Any] = {}
     while time.monotonic() < deadline:
@@ -269,40 +274,91 @@ def wait_for_composer(cdp: CDPSession, selectors: Dict[str, Any], timeout: float
                 "Sign into https://gemini.google.com/app once in the Reviewer Chrome window."
             )
         if last_state.get("hasComposer"):
-            return last_state
+            break
         time.sleep(0.5)
-    raise CDPError(f"Timed out waiting for Gemini composer at {last_state.get('href', GEMINI_APP_URL)}")
+    else:
+        raise CDPError(f"Timed out waiting for Gemini composer at {last_state.get('href', GEMINI_APP_URL)}")
+
+    if not last_state.get("activeModel") and toolbar_wait > 0:
+        tb_deadline = min(deadline, time.monotonic() + toolbar_wait)
+        while time.monotonic() < tb_deadline:
+            time.sleep(0.25)
+            cur = inspect_page_state(cdp, selectors)
+            if cur.get("signedOut"):
+                raise CDPError(
+                    "Dedicated Reviewer Chrome is not signed into Google. "
+                    "Sign into https://gemini.google.com/app once in the Reviewer Chrome window."
+                )
+            last_state = cur
+            if cur.get("activeModel"):
+                break
+    return last_state
 
 
-def switch_gemini_mode(cdp: CDPSession, selectors: Dict[str, Any], mode: str) -> bool:
-    """Switch Gemini Web segmented mode toggle ('task' or 'chat')."""
-    keywords = selectors["task_toggle_keywords"] if mode == "task" else selectors["chat_toggle_keywords"]
-    js = f"""
+def _probe_mode_toggle_js(keywords: List[str], *, click: bool) -> str:
+    action = (
+        "el.click(); return hasAttr ? 'clicked' : 'clicked_no_attr';"
+        if click
+        else "return hasAttr ? 'inactive' : 'no_attr';"
+    )
+    return f"""
     (() => {{
       const kws = {json.dumps(keywords)}.map(s => s.toLowerCase());
       const candidates = Array.from(
         document.querySelectorAll("button, [role='tab'], [role='radio'], mat-button-toggle button")
       );
       for (const el of candidates) {{
+        if (el.closest('bard-sidenav, side-navigation-content, [role="navigation"], nav, aside')) continue;
         const rect = el.getBoundingClientRect();
         if (rect.width <= 0 || rect.height <= 0) continue;
         const text = (el.innerText || "").trim().toLowerCase();
         const aria = (el.getAttribute("aria-label") || "").trim().toLowerCase();
         if (kws.some(k => text === k || aria === k || aria.includes(k))) {{
+          const hasAttr = el.hasAttribute("aria-pressed") ||
+                          el.hasAttribute("aria-selected") ||
+                          el.classList.contains("mat-button-toggle");
           const pressed = el.getAttribute("aria-pressed") === "true" ||
                           el.getAttribute("aria-selected") === "true" ||
                           el.classList.contains("mat-button-toggle-checked");
-          if (!pressed) el.click();
-          return true;
+          if (pressed) return "already";
+          {action}
         }}
       }}
-      return false;
+      return "not_found";
     }})()
     """
-    result = bool(cdp.eval_js(js))
-    if result:
-        time.sleep(0.6)
-    return result
+
+
+def switch_gemini_mode(
+    cdp: CDPSession,
+    selectors: Dict[str, Any],
+    mode: str,
+    wait_timeout: float = 8.0,
+) -> bool:
+    """Wait for segmented mode toggle hydration if needed, switch ('task'/'chat'), and confirm active."""
+    keywords = selectors["task_toggle_keywords"] if mode == "task" else selectors["chat_toggle_keywords"]
+    click_js = _probe_mode_toggle_js(keywords, click=True)
+    verify_js = _probe_mode_toggle_js(keywords, click=False)
+    deadline = time.monotonic() + wait_timeout
+
+    while True:
+        status = str(cdp.eval_js(click_js) or "")
+        if status == "already":
+            return True
+        if status == "clicked_no_attr":
+            time.sleep(0.6)
+            return True
+        if status == "clicked":
+            confirm_deadline = min(deadline, time.monotonic() + 1.5)
+            while True:
+                time.sleep(0.15)
+                if str(cdp.eval_js(verify_js) or "") == "already":
+                    return True
+                if time.monotonic() >= confirm_deadline:
+                    break
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.25)
 
 
 def _click_dropdown_item(
@@ -352,21 +408,22 @@ def _dismiss_overlay(cdp: CDPSession) -> None:
     )
 
 
-def switch_gemini_model(cdp: CDPSession, selectors: Dict[str, Any], target_model: str) -> Tuple[bool, str]:
-    """Select target_model (e.g., 'Neon') in Gemini Web's model dropdown if not already active."""
+def switch_gemini_model(
+    cdp: CDPSession,
+    selectors: Dict[str, Any],
+    target_model: str,
+    wait_timeout: float = 8.0,
+) -> Tuple[bool, str]:
+    """Select target_model (e.g., 'Neon') in Gemini Web's model dropdown after hydration."""
     wanted = (target_model or "").strip()
     if not wanted or wanted.lower() in ("auto", "default", "none"):
         return True, ""
-
-    cur_state = inspect_page_state(cdp, selectors)
-    cur_model = str(cur_state.get("activeModel") or "")
-    if cur_model and wanted.lower() in cur_model.lower():
-        return True, cur_model
 
     open_menu_js = f"""
     (() => {{
       for (const sel of {json.dumps(selectors.get("model_selector", []))}) {{
         for (const el of document.querySelectorAll(sel)) {{
+          if (el.closest('bard-sidenav, side-navigation-content, [role="navigation"], nav, aside')) continue;
           const r = el.getBoundingClientRect();
           if (r.width > 0 && r.height > 0) {{
             el.click();
@@ -377,7 +434,23 @@ def switch_gemini_model(cdp: CDPSession, selectors: Dict[str, Any], target_model
       return false;
     }})()
     """
-    if not cdp.eval_js(open_menu_js):
+
+    deadline = time.monotonic() + wait_timeout
+    cur_model = ""
+    opened = False
+    while True:
+        cur_state = inspect_page_state(cdp, selectors)
+        cur_model = str(cur_state.get("activeModel") or "")
+        if cur_model and wanted.lower() in cur_model.lower():
+            return True, cur_model
+        if cdp.eval_js(open_menu_js):
+            opened = True
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.25)
+
+    if not opened:
         return False, cur_model
 
     time.sleep(0.45)
@@ -386,9 +459,16 @@ def switch_gemini_model(cdp: CDPSession, selectors: Dict[str, Any], target_model
         _dismiss_overlay(cdp)
         return False, cur_model
 
-    time.sleep(0.5)
-    new_state = inspect_page_state(cdp, selectors)
-    new_model = str(new_state.get("activeModel") or clicked_label)
+    confirm_deadline = time.monotonic() + 2.0
+    new_model = clicked_label
+    while time.monotonic() < confirm_deadline:
+        time.sleep(0.2)
+        new_state = inspect_page_state(cdp, selectors)
+        candidate = str(new_state.get("activeModel") or "")
+        if candidate:
+            new_model = candidate
+            if wanted.lower() in new_model.lower():
+                return True, new_model
     return (wanted.lower() in new_model.lower()), new_model
 
 
@@ -396,6 +476,7 @@ def switch_thinking_level(
     cdp: CDPSession,
     selectors: Dict[str, Any],
     thinking_level: str,
+    wait_timeout: float = 1.5,
 ) -> Tuple[bool, str]:
     """Select reasoning/thinking tier if exposed by the active Gemini Web UI/model."""
     wanted = (thinking_level or "").strip()
@@ -418,7 +499,16 @@ def switch_thinking_level(
       return false;
     }})()
     """
-    if not cdp.eval_js(open_thinking_js):
+    deadline = time.monotonic() + wait_timeout
+    opened = False
+    while True:
+        if cdp.eval_js(open_thinking_js):
+            opened = True
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.25)
+    if not opened:
         return False, ""
 
     time.sleep(0.4)
