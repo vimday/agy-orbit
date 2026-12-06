@@ -1,0 +1,8 @@
+# Copy to your repository root as `.orbitignore` to block custom sensitive or internal paths
+# from leaving localhost in Orbit diff bundles.
+
+INTERNAL_NOTES.md
+data/locked_holdout/**
+*.local.json
+secrets/**
+internal-notes/**

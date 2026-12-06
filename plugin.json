@@ -1,0 +1,24 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "orbit",
+  "displayName": "Orbit",
+  "version": "1.0.0",
+  "description": "Closed-loop collaboration bridging local coding sessions with Gemini Web Chat and Task threads until human decisions are needed.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Run /orbit doctor to verify the Reviewer Chrome connection",
+    "Enable /orbit auto on and run a code-review pass on my current changes",
+    "Run /orbit with research-audit preset on the latest experiment diff"
+  ],
+  "author": {
+    "name": "vimday"
+  },
+  "license": "MIT",
+  "keywords": [
+    "code-review",
+    "autopilot",
+    "verification",
+    "workflow",
+    "cdp"
+  ]
+}
