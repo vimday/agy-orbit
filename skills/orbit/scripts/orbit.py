@@ -12,6 +12,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from orbit_lib.browser import (  # noqa: E402
+    import_github_repo_via_cdp,
     inspect_dom_diagnostics,
     inspect_page_state,
     poll_for_response,
@@ -91,6 +92,7 @@ __all__ = [
     "ensure_utf8_stdio",
     "extract_thread_id",
     "find_chrome_binary",
+    "import_github_repo_via_cdp",
     "inspect_dom_diagnostics",
     "inspect_page_state",
     "load_config",

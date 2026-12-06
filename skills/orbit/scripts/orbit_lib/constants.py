@@ -28,10 +28,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 
 THINKING_LEVEL_ALIASES: Dict[str, List[str]] = {
     "off": ["Off", "Instant", "关闭", "即时", "オフ"],
-    "low": ["Low", "Fast", "Minimal", "低", "快速", "極小"],
-    "medium": ["Medium", "Balanced", "中", "均衡", "中程度"],
-    "high": ["High", "Thinking", "Pro", "高", "深度思考模式", "思考"],
-    "deep": ["Deep Think", "Deep", "深度思考", "最高", "ディープ"],
+    "low": ["低", "Low", "Fast", "Minimal", "快速"],
+    "medium": ["中", "Medium", "Balanced", "深度适中", "均衡"],
+    "high": ["高", "High", "超级详尽", "Thinking", "Pro"],
+    "deep": ["Deep Think", "Deep", "深度思考", "最高", "高", "超级详尽"],
 }
 
 DEFAULT_SENSITIVE_GLOBS: List[str] = [
@@ -127,6 +127,29 @@ DEFAULT_SELECTORS: Dict[str, Any] = {
         "上传文件",
         "ファイルをアップロード",
     ],
+    "more_upload_items": [
+        "更多上传选项",
+        "More upload options",
+        "その他のアップロード",
+    ],
+    "import_code_items": [
+        "导入代码",
+        "Import code",
+        "コードをインポート",
+    ],
+    "import_code_inputs": [
+        '.cdk-overlay-pane input[aria-label*="GitHub" i]',
+        '[role="dialog"] input[aria-label*="GitHub" i]',
+        '.cdk-overlay-pane input[placeholder*="github" i]',
+        '[role="dialog"] input[placeholder*="github" i]',
+        '.cdk-overlay-pane input[type="text"]',
+        '[role="dialog"] input[type="text"]',
+    ],
+    "import_confirm_keywords": [
+        "导入",
+        "Import",
+        "インポート",
+    ],
     "model_selector": [
         '[data-test-id="bard-mode-menu-button"]',
         'button[data-test-id*="model" i]',
@@ -136,6 +159,8 @@ DEFAULT_SELECTORS: Dict[str, Any] = {
         'button[aria-label*="模式选择器"]',
     ],
     "model_menu_items": [
+        "gem-menu-item[role='menuitemradio']",
+        "gem-menu-item[role='menuitem']",
         'button[role="menuitem"]',
         'button[role="menuitemradio"]',
         '[role="menuitem"]',
@@ -152,7 +177,16 @@ DEFAULT_SELECTORS: Dict[str, Any] = {
         'button[aria-label*="思考"]',
         'button[aria-label*="推理"]',
     ],
+    "thinking_submenu_keywords": [
+        "思考等级",
+        "Thinking level",
+        "Thinking effort",
+        "Reasoning level",
+        "思考レベル",
+    ],
     "thinking_menu_items": [
+        "gem-menu-item[role='menuitemradio']",
+        "gem-menu-item[role='menuitem']",
         'button[role="menuitem"]',
         'button[role="menuitemradio"]',
         '[role="menuitem"]',

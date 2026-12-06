@@ -58,7 +58,16 @@ class MockCDPServer:
         self.model_switches: List[str] = []
         self.thinking_switches: List[str] = []
         self.available_models: List[str] = ["Carbon", "Neon"]
-        self.available_thinking: List[str] = ["Low", "High", "Deep Think"]
+        self.available_thinking: List[str] = ["低 快速、高效", "中 深度适中", "高 超级详尽"]
+        self.standalone_thinking_present: bool = True
+        self.nested_thinking_present: bool = False
+        self.github_import_enabled: bool = True
+        self._import_dialog_open: bool = False
+        self._import_input_focused: bool = False
+        self._import_buf: List[str] = []
+        self.imported_repo_urls: List[str] = []
+        self._repo_attached: bool = False
+        self.preserved_existing_flags: List[bool] = []
         self.hydrate_after: int = 0
         self._state_polls: int = 0
         self.mode_toggle_present: bool = True
@@ -252,7 +261,11 @@ class MockCDPServer:
                     )
                     self._ws_send(conn, json.dumps({"id": req_id, "result": {}}))
                 elif method == "Input.insertText":
-                    cur_buf.append(params.get("text", ""))
+                    text = params.get("text", "")
+                    if self._import_dialog_open and self._import_input_focused:
+                        self._import_buf.append(text)
+                    else:
+                        cur_buf.append(text)
                     self._ws_send(conn, json.dumps({"id": req_id, "result": {}}))
                 elif method == "Input.dispatchKeyEvent":
                     if params.get("type") == "keyDown" and params.get("modifiers") == 8:
@@ -318,7 +331,24 @@ class MockCDPServer:
                 "approvalPrompt": self.approval_keyword,
                 "errorBanner": self.error_banner,
             }
+        if "dialogOpen" in expr:
+            return {"dialogOpen": self._import_dialog_open, "attached": self._repo_attached}
+        if "inp.select()" in expr:
+            if not self.github_import_enabled:
+                return False
+            self._import_input_focused = True
+            return True
+        if "kws.includes(t)" in expr:
+            if not self._import_dialog_open:
+                return False
+            self._import_dialog_open = False
+            self._import_input_focused = False
+            self.imported_repo_urls.append("".join(self._import_buf))
+            self._import_buf.clear()
+            self._repo_attached = True
+            return True
         if ("Upload" in expr and "aria-label" in expr) or "Upload files" in expr:
+            self._open_menu_kind = "upload"
             return True
         if "mat-button-toggle" in expr:
             if self._state_polls <= self.hydrate_after or not self.mode_toggle_present:
@@ -336,8 +366,8 @@ class MockCDPServer:
                 return False
             self._open_menu_kind = "model"
             return True
-        if "thinking" in expr and "reasoning" in expr:
-            if not self.available_thinking:
+        if "chosen.click()" not in expr and "thinking" in expr and "reasoning" in expr:
+            if not self.standalone_thinking_present or not self.available_thinking:
                 return False
             self._open_menu_kind = "thinking"
             return True
@@ -345,6 +375,11 @@ class MockCDPServer:
             m = re.search(r"const kws = (\[.*?\]);", expr)
             kws: List[str] = json.loads(m.group(1)) if m else []
             if self._open_menu_kind == "model":
+                if self.nested_thinking_present and any(
+                    sub in kws for sub in ("思考等级", "thinking level", "thinking effort")
+                ):
+                    self._open_menu_kind = "thinking"
+                    return "思考等级"
                 for candidate in self.available_models:
                     if any(k in candidate.lower() for k in kws):
                         self.active_model = candidate
@@ -352,13 +387,32 @@ class MockCDPServer:
                         return candidate
             elif self._open_menu_kind == "thinking":
                 for candidate in self.available_thinking:
-                    if any(k in candidate.lower() for k in kws):
+                    low_c = candidate.lower()
+                    first_tok = low_c.split(" ")[0]
+                    if any(first_tok == k or low_c.startswith(k + " ") for k in kws):
                         self.thinking_switches.append(candidate)
                         return candidate
+                for candidate in self.available_thinking:
+                    low_c = candidate.lower()
+                    if any(k in low_c for k in kws):
+                        self.thinking_switches.append(candidate)
+                        return candidate
+            elif self._open_menu_kind == "upload":
+                if not self.github_import_enabled:
+                    return ""
+                if any(k in kws for k in ("更多上传选项", "more upload options")):
+                    return "更多上传选项"
+                if any(k in kws for k in ("导入代码", "import code")):
+                    self._import_dialog_open = True
+                    self._import_buf.clear()
+                    return "导入代码"
             return ""
         if "selectAllChildren" in expr:
-            cur_buf.clear()
-            return True
+            preserve = "const preserve = true" in expr
+            self.preserved_existing_flags.append(preserve)
+            if not preserve:
+                cur_buf.clear()
+            return "nonempty" if (preserve and self._repo_attached) else "ok"
         if "send-button" in expr:
             self.submitted_chunks.append("".join(cur_buf))
             cur_buf.clear()
@@ -849,7 +903,7 @@ class OrbitTests(unittest.TestCase):
         self.server.reply_queue.append("Thinking high OK.")
         rc_ok = orbit.main([*self._base_args("conv:think-ok"), "--cwd", str(ws), "-m", "Test thinking high"])
         self.assertEqual(rc_ok, orbit.EXIT_OK)
-        self.assertEqual(self.server.thinking_switches, ["High"])
+        self.assertEqual(self.server.thinking_switches, ["高 超级详尽"])
 
         self.server.available_thinking = []
         self.server.reply_queue.append("Fallback OK.")
@@ -869,6 +923,120 @@ class OrbitTests(unittest.TestCase):
         self.assertEqual(rc_warn, orbit.EXIT_OK)
         self.assertIn("[THINKING_WARNING]", err_buf.getvalue())
 
+    def test_chat_nested_thinking_submenu_selection(self) -> None:
+        ws = Path(self.tmpdir.name) / "nested-think-ws"
+        ws.mkdir()
+        self.server.standalone_thinking_present = False
+        self.server.nested_thinking_present = True
+        self.server.active_model = "Carbon"
+        self.server.reply_queue.append("Nested high thinking OK.")
+
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc = orbit.main(
+                [
+                    *self._base_args("conv:nested-think"),
+                    "--cwd",
+                    str(ws),
+                    "--mode",
+                    "chat",
+                    "--model",
+                    "Carbon",
+                    "--thinking",
+                    "high",
+                    "-m",
+                    "Audit via nested thinking submenu",
+                ]
+            )
+        self.assertEqual(rc, orbit.EXIT_OK)
+        self.assertEqual(self.server.thinking_switches, ["高 超级详尽"])
+        self.assertNotIn("[THINKING_WARNING]", err_buf.getvalue())
+
+        # In Task mode where nested 思考等级 does not exist, warns gracefully without aborting
+        self.server.nested_thinking_present = False
+        self.server.reply_queue.append("Task without submenu OK.")
+        err_warn = io.StringIO()
+        with contextlib.redirect_stderr(err_warn):
+            rc2 = orbit.main(
+                [
+                    *self._base_args("conv:task-no-think"),
+                    "--cwd",
+                    str(ws),
+                    "--mode",
+                    "task",
+                    "--model",
+                    "Neon",
+                    "--thinking",
+                    "high",
+                    "-m",
+                    "Task mode with thinking flag",
+                ]
+            )
+        self.assertEqual(rc2, orbit.EXIT_OK)
+        self.assertIn("[THINKING_WARNING]", err_warn.getvalue())
+
+    def test_github_context_import_code_dialog_and_fallback(self) -> None:
+        ws = Path(self.tmpdir.name) / "gh-import-ws"
+        ws.mkdir()
+        self.server.github_import_enabled = True
+        self.server.active_model = "Carbon"
+        self.server.reply_queue.append("Imported GitHub repo OK.")
+
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc = orbit.main(
+                [
+                    *self._base_args("conv:gh-import"),
+                    "--cwd",
+                    str(ws),
+                    "--mode",
+                    "task",
+                    "--model",
+                    "Neon",
+                    "--context",
+                    "github",
+                    "--repo",
+                    "https://github.com/vimday/agy-orbit",
+                    "--branch",
+                    "main",
+                    "-m",
+                    "Inspect latest repo files.",
+                ]
+            )
+        self.assertEqual(rc, orbit.EXIT_OK)
+        self.assertNotIn("[GITHUB_IMPORT_WARNING]", err_buf.getvalue())
+        self.assertEqual(self.server.imported_repo_urls, ["https://github.com/vimday/agy-orbit/tree/main"])
+        self.assertEqual(self.server.preserved_existing_flags[-1], True)
+        self.assertFalse(self.server.submitted_chunks[-1].lstrip().startswith("@GitHub "))
+
+        # When Import Code dialog is unavailable, warns gracefully and still submits
+        self.server.github_import_enabled = False
+        self.server.reply_queue.append("Fallback text submit OK.")
+        err_warn = io.StringIO()
+        with contextlib.redirect_stderr(err_warn):
+            rc2 = orbit.main(
+                [
+                    *self._base_args("conv:gh-fallback"),
+                    "--cwd",
+                    str(ws),
+                    "--mode",
+                    "task",
+                    "--model",
+                    "Neon",
+                    "--context",
+                    "github",
+                    "--repo",
+                    "https://github.com/vimday/agy-orbit",
+                    "--branch",
+                    "main",
+                    "-m",
+                    "Inspect fallback.",
+                ]
+            )
+        self.assertEqual(rc2, orbit.EXIT_OK)
+        self.assertIn("[GITHUB_IMPORT_WARNING]", err_warn.getvalue())
+        self.assertEqual(self.server.preserved_existing_flags[-1], False)
+
     def test_live_dom_calibration_selectors_and_privacy_filters(self) -> None:
         self.assertIn("对话", orbit.DEFAULT_SELECTORS["chat_toggle_keywords"])
         src = (REPO_ROOT / "skills" / "orbit" / "scripts" / "orbit_lib" / "browser.py").read_text(
@@ -880,7 +1048,7 @@ class OrbitTests(unittest.TestCase):
     def test_plugin_manifest_and_skill_md_strict_compliance(self) -> None:
         manifest = json.loads(PLUGIN_JSON.read_text(encoding="utf-8"))
         self.assertEqual(manifest["name"], "orbit")
-        self.assertEqual(manifest["version"], "2.0.1")
+        self.assertEqual(manifest["version"], "2.1.0")
         self.assertFalse(manifest["name"].startswith(("antigravity", "gemini", "claude", "cursor")))
         self.assertFalse(
             manifest["displayName"].lower().startswith(("antigravity", "gemini", "claude", "cursor"))

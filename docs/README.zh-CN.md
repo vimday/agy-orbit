@@ -52,9 +52,9 @@ Orbit 所有运行参数**均不写死**，按 **4 层优先级**生效（`CLI �
 | 配置项 | 默认值 | 环境变量 | 可选值与说明 |
 | :--- | :--- | :--- | :--- |
 | `--mode` | `task` | `ORBIT_MODE` | `task`（深度任务模式）或 `chat`（轻量对话模式） |
-| `--model` | `Neon` | `ORBIT_MODEL` | Gemini 网页端模型菜单任意名称（如 `Neon`、`Carbon`），或 `auto` 保持浏览器当前模型 |
-| `--thinking` | `auto` | `ORBIT_THINKING` | 思考/推理等级：`auto`、`off`、`low`、`medium`、`high`、`deep` 或自定义菜单文案 |
-| `--context` | `auto` | `ORBIT_CONTEXT` | `auto`（`<=5KB` 内联、`>5KB` 无弹窗附件上传）、`diff`、`upload`、`github`、`none` |
+| `--model` | `Neon` | `ORBIT_MODEL` | Gemini 网页端模型菜单任意名称（如 `Hydrogen`、`Neon`、`Carbon`），或 `auto` |
+| `--thinking` | `auto` | `ORBIT_THINKING` | 对话模式模型菜单内的「思考等级」（`auto`、`low`、`medium`、`high`）；任务模式保持默认 |
+| `--context` | `auto` | `ORBIT_CONTEXT` | `auto`（`<=5KB` 内联、`>5KB` 无弹窗附件上传）、`diff`、`upload`、`github`（自动通过「导入代码」拉取分支）、`none` |
 
 ```bash
 # 查看当前目录最终生效的完整配置

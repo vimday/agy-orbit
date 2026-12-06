@@ -45,10 +45,10 @@ Run `orbit.py` asynchronously via `run_command` (with `--cwd "$PWD"`) so multi-m
 - **`2`**: CDP / sign-in / web error banner or browser approval pause (check stderr; run `--doctor` or confirm in Reviewer Chrome then `--collect-only`).
 - **`15`**: Outbound secret or `.orbitignore` match blocked transmission. Remove secrets or pass `--redact` to strip matched file diffs completely and mask inline tokens.
 
-Context modes (`--context`, never runs `git push`): `auto` *(omits empty diff, embeds `<=5KB` inline, uploads `>5KB` silently via CDP)*, `upload`, `diff`, `github` *(`--mode task` + already pushed branch)*, `none` *(text-only follow-up)*.
+Context modes (`--context`, never runs `git push`): `auto` *(omits empty diff, embeds `<=5KB` inline, uploads `>5KB` silently via CDP)*, `upload`, `diff`, `github` *(imports the pushed GitHub repo/branch snapshot via Gemini's **Import Code** dialog — works with private repos once GitHub is connected in Gemini)*, `none` *(text-only follow-up)*.
 
 ## Configuration & Gotchas
 
 - **4-layer precedence**: `CLI flags > Environment variables (ORBIT_MODE, ORBIT_MODEL, ORBIT_THINKING, ORBIT_CONTEXT, ORBIT_TIMEOUT, ORBIT_EXPECT_MODEL) > <repo>/.orbit.json > ~/.config/agy-orbit/config.json > defaults (mode=task, model=Neon, thinking=auto)`.
-- **Graceful fallback**: Missing `--model` or `--thinking` controls emit `[MODEL_WARNING]` / `[THINKING_WARNING]` on stderr without aborting.
+- **Mode vs. Thinking controls**: Task mode supports `Hydrogen` / `Neon` / `Carbon` models (`thinking=auto` leaves Task defaults intact). Chat mode exposes nested `Thinking level` tiers (`low`, `medium`, `high`) inside the model menu. Missing controls emit non-blocking warnings on stderr without aborting.
 - **Isolated Chrome (`Chrome 136+`)**: `--remote-debugging-port=9222` requires a separate `--user-data-dir` (`~/.gemini-task-reviewer`). Do not open DevTools on the active Gemini tab while Orbit is attached. Run `--inspect-dom` to troubleshoot changed UI selectors (`references/selector-troubleshooting.md`).

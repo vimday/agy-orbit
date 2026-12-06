@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -365,30 +366,52 @@ def _click_dropdown_item(
     cdp: CDPSession,
     item_selectors: List[str],
     keywords: List[str],
+    *,
+    last_pane_only: bool = False,
+    exclude_test_id_prefix: str = "",
 ) -> str:
     pick_js = f"""
     (() => {{
       const kws = {json.dumps([k.lower() for k in keywords])};
       const itemSels = {json.dumps(item_selectors)};
+      const lastPaneOnly = {"true" if last_pane_only else "false"};
+      const excludePrefix = {json.dumps(exclude_test_id_prefix)};
+      const panes = Array.from(document.querySelectorAll(".cdk-overlay-pane")).filter(p => {{
+        const r = p.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      }});
+      const root = (lastPaneOnly && panes.length > 0) ? panes[panes.length - 1] : document;
       const seen = new Set();
       const matches = [];
       for (const sel of itemSels) {{
-        for (const el of document.querySelectorAll(sel)) {{
+        for (const el of root.querySelectorAll(sel)) {{
           if (seen.has(el)) continue;
           seen.add(el);
           if (el.closest('bard-sidenav, side-navigation-content, [role="navigation"], nav, aside')) continue;
+          if (excludePrefix) {{
+            const tid = el.getAttribute("data-test-id") || el.getAttribute("data-testid") || "";
+            if (tid.startsWith(excludePrefix)) continue;
+          }}
           const r = el.getBoundingClientRect();
           if (r.width <= 0 || r.height <= 0) continue;
           const txt = (el.innerText || "").trim().replace(/\\s+/g, " ");
           const aria = (el.getAttribute("aria-label") || "").trim().replace(/\\s+/g, " ");
-          const combined = (txt + " " + aria).toLowerCase();
-          if (kws.some(k => combined.includes(k))) {{
-            matches.push({{ el, score: (txt || aria).length }});
+          const lowTxt = txt.toLowerCase();
+          const lowAria = aria.toLowerCase();
+          const firstTok = lowTxt.split(" ")[0] || "";
+          let rank = -1;
+          if (kws.some(k => lowTxt === k || lowAria === k || firstTok === k || lowTxt.startsWith(k + " "))) {{
+            rank = 0;
+          }} else if (kws.some(k => lowTxt.includes(k) || lowAria.includes(k))) {{
+            rank = 1;
+          }}
+          if (rank >= 0) {{
+            matches.push({{ el, rank, len: (txt || aria).length }});
           }}
         }}
       }}
       if (matches.length === 0) return "";
-      matches.sort((a, b) => a.score - b.score);
+      matches.sort((a, b) => (a.rank - b.rank) || (a.len - b.len));
       const chosen = matches[0].el;
       chosen.click();
       return (chosen.innerText || chosen.getAttribute("aria-label") || "").trim();
@@ -478,20 +501,145 @@ def switch_thinking_level(
     thinking_level: str,
     wait_timeout: float = 1.5,
 ) -> Tuple[bool, str]:
-    """Select reasoning/thinking tier if exposed by the active Gemini Web UI/model."""
+    """Select reasoning/thinking tier via standalone button or nested model-menu submenu."""
     wanted = (thinking_level or "").strip()
     if not wanted or wanted.lower() in ("auto", "default", "none"):
         return True, "auto"
 
     keywords = THINKING_LEVEL_ALIASES.get(wanted.lower(), [wanted])
-    open_thinking_js = f"""
+    menu_items = selectors.get("thinking_menu_items", selectors.get("model_menu_items", []))
+
+    def _open_visible(sel_list: List[str]) -> str:
+        return f"""
+        (() => {{
+          for (const sel of {json.dumps(sel_list)}) {{
+            for (const el of document.querySelectorAll(sel)) {{
+              if (el.closest('bard-sidenav, side-navigation-content, [role="navigation"], nav, aside')) continue;
+              const r = el.getBoundingClientRect();
+              if (r.width > 0 && r.height > 0) {{
+                el.click();
+                return true;
+              }}
+            }}
+          }}
+          return false;
+        }})()
+        """
+
+    standalone_js = _open_visible(selectors.get("thinking_selector", []))
+    standalone_deadline = time.monotonic() + min(wait_timeout, 0.4)
+    while True:
+        if cdp.eval_js(standalone_js):
+            time.sleep(0.4)
+            clicked = _click_dropdown_item(cdp, menu_items, keywords)
+            if not clicked:
+                _dismiss_overlay(cdp)
+                return False, ""
+            time.sleep(0.35)
+            return True, clicked
+        if time.monotonic() >= standalone_deadline:
+            break
+        time.sleep(0.2)
+
+    model_menu_js = _open_visible(selectors.get("model_selector", []))
+    deadline = time.monotonic() + wait_timeout
+    opened_model_menu = False
+    while True:
+        if cdp.eval_js(model_menu_js):
+            opened_model_menu = True
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.25)
+    if not opened_model_menu:
+        return False, ""
+
+    time.sleep(0.45)
+    submenu_kws = selectors.get("thinking_submenu_keywords", ["思考等级", "Thinking level"])
+    submenu_clicked = _click_dropdown_item(cdp, menu_items, submenu_kws)
+    if not submenu_clicked:
+        _dismiss_overlay(cdp)
+        return False, ""
+
+    time.sleep(0.5)
+    picked = _click_dropdown_item(
+        cdp,
+        menu_items,
+        keywords,
+        last_pane_only=True,
+        exclude_test_id_prefix="bard-mode-option-",
+    )
+    if not picked:
+        _dismiss_overlay(cdp)
+        time.sleep(0.15)
+        _dismiss_overlay(cdp)
+        return False, ""
+
+    time.sleep(0.35)
+    _dismiss_overlay(cdp)
+    return True, picked
+
+
+def import_github_repo_via_cdp(
+    cdp: CDPSession,
+    selectors: Dict[str, Any],
+    repo_url: str,
+    branch: str = "",
+    timeout: float = 25.0,
+) -> bool:
+    """Attach a GitHub repository/branch via Gemini Web's Import Code dialog."""
+    clean_url = repo_url.strip().rstrip("/")
+    if not clean_url:
+        return False
+    clean_branch = branch.strip()
+    target_url = (
+        f"{clean_url}/tree/{clean_branch}"
+        if clean_branch and clean_branch != "HEAD" and "/tree/" not in clean_url
+        else clean_url
+    )
+    parts = [p for p in urllib.parse.urlparse(clean_url).path.split("/") if p]
+    repo_slug = "/".join(parts[-2:]) if len(parts) >= 2 else (parts[-1] if parts else clean_url)
+    repo_name = parts[-1] if parts else clean_url
+
+    open_upload_js = f"""
     (() => {{
-      for (const sel of {json.dumps(selectors.get("thinking_selector", []))}) {{
-        for (const el of document.querySelectorAll(sel)) {{
-          if (el.closest('bard-sidenav, side-navigation-content, [role="navigation"], nav, aside')) continue;
-          const r = el.getBoundingClientRect();
+      for (const sel of {json.dumps(selectors.get("upload_menu_triggers", []))}) {{
+        for (const btn of document.querySelectorAll(sel)) {{
+          const r = btn.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) {{ btn.click(); return true; }}
+        }}
+      }}
+      return false;
+    }})()
+    """
+    if not cdp.eval_js(open_upload_js):
+        return False
+
+    time.sleep(0.45)
+    menu_items = selectors.get("thinking_menu_items", selectors.get("model_menu_items", []))
+    import_kws = selectors.get("import_code_items", ["导入代码", "Import code"])
+    more_kws = selectors.get("more_upload_items", ["更多上传选项", "More upload options"])
+
+    if not _click_dropdown_item(cdp, menu_items, import_kws):
+        if not _click_dropdown_item(cdp, menu_items, more_kws):
+            _dismiss_overlay(cdp)
+            return False
+        time.sleep(0.5)
+        if not _click_dropdown_item(cdp, menu_items, import_kws, last_pane_only=True):
+            _dismiss_overlay(cdp)
+            time.sleep(0.15)
+            _dismiss_overlay(cdp)
+            return False
+
+    time.sleep(0.7)
+    focus_inp_js = f"""
+    (() => {{
+      for (const sel of {json.dumps(selectors.get("import_code_inputs", []))}) {{
+        for (const inp of document.querySelectorAll(sel)) {{
+          const r = inp.getBoundingClientRect();
           if (r.width > 0 && r.height > 0) {{
-            el.click();
+            inp.focus();
+            inp.select();
             return true;
           }}
         }}
@@ -499,30 +647,65 @@ def switch_thinking_level(
       return false;
     }})()
     """
-    deadline = time.monotonic() + wait_timeout
-    opened = False
-    while True:
-        if cdp.eval_js(open_thinking_js):
-            opened = True
-            break
-        if time.monotonic() >= deadline:
-            break
-        time.sleep(0.25)
-    if not opened:
-        return False, ""
-
-    time.sleep(0.4)
-    clicked_label = _click_dropdown_item(
-        cdp,
-        selectors.get("thinking_menu_items", selectors.get("model_menu_items", [])),
-        keywords,
-    )
-    if not clicked_label:
+    if not cdp.eval_js(focus_inp_js):
         _dismiss_overlay(cdp)
-        return False, ""
+        return False
 
+    cdp.call("Input.insertText", {"text": target_url})
     time.sleep(0.4)
-    return True, clicked_label
+
+    confirm_kws = selectors.get("import_confirm_keywords", ["导入", "Import"])
+    confirm_js = f"""
+    (() => {{
+      const kws = {json.dumps([k.lower() for k in confirm_kws])};
+      const btns = Array.from(document.querySelectorAll('.cdk-overlay-pane button, [role="dialog"] button, mat-dialog-container button'));
+      for (const b of btns) {{
+        if (b.disabled) continue;
+        const r = b.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        const t = (b.innerText || "").trim().toLowerCase();
+        if (kws.includes(t)) {{ b.click(); return true; }}
+      }}
+      return false;
+    }})()
+    """
+    if not cdp.eval_js(confirm_js):
+        _dismiss_overlay(cdp)
+        return False
+
+    poll_js = f"""
+    (() => {{
+      const isVis = (el) => {{ const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }};
+      let dialogOpen = false;
+      for (const sel of {json.dumps(selectors.get("import_code_inputs", []))}) {{
+        for (const inp of document.querySelectorAll(sel)) {{
+          if (isVis(inp)) {{ dialogOpen = true; break; }}
+        }}
+        if (dialogOpen) break;
+      }}
+      const slug = {json.dumps(repo_slug.lower())};
+      const name = {json.dumps(repo_name.lower())};
+      const area = document.querySelector("input-area-v2, .input-area-container, fieldset");
+      const areaText = area ? (area.innerText || "").toLowerCase() : "";
+      const hasChip = Array.from(document.querySelectorAll("input-area-v2 button, .input-area-container button"))
+        .some(b => isVis(b) && (b.getAttribute("aria-label") || "").toLowerCase().includes(name));
+      return {{
+        dialogOpen,
+        attached: hasChip || areaText.includes(slug) || areaText.includes(name),
+      }};
+    }})()
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        time.sleep(0.5)
+        st = cdp.eval_js(poll_js)
+        if isinstance(st, dict) and (not st.get("dialogOpen")) and st.get("attached"):
+            time.sleep(0.3)
+            _dismiss_overlay(cdp)
+            return True
+
+    _dismiss_overlay(cdp)
+    return False
 
 
 def upload_attachment_via_cdp(
@@ -619,11 +802,18 @@ def upload_attachment_via_cdp(
                 cdp.call("Page.setInterceptFileChooserDialog", {"enabled": False})
 
 
-def submit_prompt(cdp: CDPSession, selectors: Dict[str, Any], prompt_text: str) -> None:
-    """Focus composer, inject prompt text atomically or via Input.insertText, and submit."""
+def submit_prompt(
+    cdp: CDPSession,
+    selectors: Dict[str, Any],
+    prompt_text: str,
+    *,
+    preserve_existing: bool = False,
+) -> None:
+    """Focus composer, inject prompt text (optionally preserving attached blots), and submit."""
     focus_js = f"""
     (() => {{
       const sels = {json.dumps(selectors["composer"])};
+      const preserve = {"true" if preserve_existing else "false"};
       for (const sel of sels) {{
         for (const el of document.querySelectorAll(sel)) {{
           const rect = el.getBoundingClientRect();
@@ -631,23 +821,34 @@ def submit_prompt(cdp: CDPSession, selectors: Dict[str, Any], prompt_text: str) 
             el.focus();
             const selObj = window.getSelection();
             if (selObj) {{
-              selObj.selectAllChildren(el);
-              selObj.deleteFromDocument();
+              if (preserve) {{
+                const range = document.createRange();
+                range.selectNodeContents(el);
+                range.collapse(false);
+                selObj.removeAllRanges();
+                selObj.addRange(range);
+              }} else {{
+                selObj.selectAllChildren(el);
+                selObj.deleteFromDocument();
+              }}
             }}
-            return true;
+            return preserve && (el.innerText || "").trim().length > 0 ? "nonempty" : "ok";
           }}
         }}
       }}
-      return false;
+      return "";
     }})()
     """
-    if not cdp.eval_js(focus_js):
+    focus_state = str(cdp.eval_js(focus_js) or "")
+    if not focus_state:
         raise CDPError("Could not focus Gemini prompt editor")
 
+    outgoing_text = ("\n" + prompt_text) if focus_state == "nonempty" else prompt_text
     exec_insert_js = f"""
     (() => {{
       const sels = {json.dumps(selectors["composer"])};
-      const text = {json.dumps(prompt_text)};
+      const text = {json.dumps(outgoing_text)};
+      const expectedMin = {min(20, len(prompt_text.strip()) // 2)};
       for (const sel of sels) {{
         for (const el of document.querySelectorAll(sel)) {{
           const rect = el.getBoundingClientRect();
@@ -656,7 +857,6 @@ def submit_prompt(cdp: CDPSession, selectors: Dict[str, Any], prompt_text: str) 
             const ok = document.execCommand && document.execCommand("insertText", false, text);
             if (!ok) return false;
             const actualLen = (el.innerText || "").trim().length;
-            const expectedMin = Math.min(20, Math.floor(text.trim().length * 0.5));
             return actualLen >= expectedMin;
           }}
         }}
@@ -671,7 +871,7 @@ def submit_prompt(cdp: CDPSession, selectors: Dict[str, Any], prompt_text: str) 
         injected_atomically = False
 
     if not injected_atomically:
-        lines = prompt_text.split("\n")
+        lines = outgoing_text.split("\n")
         if len(lines) <= 60:
             for idx, line in enumerate(lines):
                 if line:

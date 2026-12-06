@@ -52,9 +52,9 @@ Nothing is hardcoded—Orbit resolves settings across **4 layered levels** (`CLI
 | Setting | Default | Env Var | Options / Notes |
 | :--- | :--- | :--- | :--- |
 | `--mode` | `task` | `ORBIT_MODE` | `task` (cloud sandbox / deep review) or `chat` (fast interactive chat) |
-| `--model` | `Neon` | `ORBIT_MODEL` | Any model label in Gemini Web's menu (e.g. `Neon`, `Carbon`), or `auto` to keep current |
-| `--thinking` | `auto` | `ORBIT_THINKING` | `auto`, `off`, `low`, `medium`, `high`, `deep`, or a custom UI label |
-| `--context` | `auto` | `ORBIT_CONTEXT` | `auto` (`<=5KB` inline, `>5KB` CDP file upload), `diff`, `upload`, `github`, `none` |
+| `--model` | `Neon` | `ORBIT_MODEL` | Any model label in Gemini Web's menu (e.g. `Hydrogen`, `Neon`, `Carbon`), or `auto` |
+| `--thinking` | `auto` | `ORBIT_THINKING` | Chat mode nested Thinking level (`auto`, `low`, `medium`, `high`); Task mode keeps default |
+| `--context` | `auto` | `ORBIT_CONTEXT` | `auto` (`<=5KB` inline, `>5KB` CDP file upload), `diff`, `upload`, `github` (via Import Code dialog), `none` |
 
 ```bash
 # Inspect effective resolved configuration

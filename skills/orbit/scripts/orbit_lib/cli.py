@@ -406,13 +406,32 @@ def main(argv: Optional[List[str]] = None) -> int:
                         file=sys.stderr,
                     )
 
+                preserve_existing = False
+                if cfg.context == "github" and git_snap["repo_url"]:
+                    repo_imported = browser.import_github_repo_via_cdp(
+                        cdp,
+                        selectors,
+                        git_snap["repo_url"],
+                        branch=git_snap["branch"],
+                    )
+                    if repo_imported:
+                        preserve_existing = True
+                        if prompt_text.startswith("@GitHub "):
+                            prompt_text = prompt_text[len("@GitHub ") :]
+                    else:
+                        print(
+                            f"[GITHUB_IMPORT_WARNING]: Could not attach GitHub repo '{git_snap['repo_url']}' "
+                            "via Import Code dialog; continuing with prompt text.",
+                            file=sys.stderr,
+                        )
+
                 if bundle_path is not None:
                     uploaded = browser.upload_attachment_via_cdp(cdp, selectors, bundle_path)
                     if not uploaded:
                         fallback_diff = clean_diff[:8000]
                         if fallback_diff:
                             prompt_text += f"\n```diff\n{fallback_diff}\n```\n"
-                browser.submit_prompt(cdp, selectors, prompt_text)
+                browser.submit_prompt(cdp, selectors, prompt_text, preserve_existing=preserve_existing)
 
                 live_href = str(pre_state.get("href") or GEMINI_APP_URL)
                 for _ in range(16):
