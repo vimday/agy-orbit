@@ -101,7 +101,7 @@ python3 skills/orbit/scripts/orbit.py --mode chat --model Carbon --thinking low 
 - **Zero External Dependencies, Proxy-Immune CDP**: Pure Python 3.9+ standard library (`orbit_lib/` package, `socket` RFC 6455 WebSocket + `ProxyHandler({})` direct `127.0.0.1` HTTP). Resilient when Clash, Surge, Mihomo, or corporate `HTTP_PROXY` variables are active.
 - **Silent CDP File Upload (Zero Forced `git push`)**: `--context auto` packages status, diff stat, unified diff (including untracked files), and message into `orbit-bundle-rNN.md` when `>5KB` and uploads it silently via `DOM.setFileInputFiles` + `Page.setInterceptFileChooserDialog`.
 - **Pre-Flight Secret Scanner & `--redact`**: Blocks `.env*`, `*.pem`, `*.key`, `*.secret`, `keys/*`, `*credentials*.json`, API tokens, and custom `.orbitignore` globs (`exit 15`); `--redact` physically strips matched sensitive file diffs and masks inline secrets.
-- **1-to-1 Session Binding & Live DOM Tools**: Binds `ANTIGRAVITY_CONVERSATION_ID` (or `<repo>:<branch>`) to its `gemini.google.com/app/<id>` tab, strips Gemini thinking drawers and UI chrome cleanly, and includes privacy-filtered `--inspect-dom` diagnostics.
+- **1-to-1 Session Binding & Human Mid-Thread Takeover**: Automatically binds `ANTIGRAVITY_CONVERSATION_ID` (`conv:<uuid>`) to one `gemini.google.com/app/<id>` tab. `--mode`, `--model`, and `--thinking` configure the thread on Round 1; follow-up rounds respect manual browser switches (e.g., human changes `Neon -> Carbon` in Chrome) without resetting them (`--apply-settings` overrides explicitly). Also includes privacy-filtered `--inspect-dom` diagnostics.
 
 ## Quality & Tests
 

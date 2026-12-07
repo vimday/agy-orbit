@@ -1187,10 +1187,127 @@ assert(!matchesApprovalKw("这是一段很长很长的包含允许一次的说�
             )
             subprocess.run([node_bin, "-e", probe_js], check=True, capture_output=True, text=True)
 
+    def test_existing_thread_preserves_human_model_switch_and_apply_settings_override(self) -> None:
+        ws = Path(self.tmpdir.name) / "takeover-ws"
+        ws.mkdir()
+        self.server.active_model = "Carbon"
+        self.server.available_models = ["Carbon", "Neon"]
+        self.server.reply_queue.extend(
+            [
+                "Round 1 created on Task + Neon.",
+                "Round 2 continued on human-selected Carbon.",
+                "Round 3 overridden back to Neon.",
+            ]
+        )
+
+        rc1 = orbit.main(
+            [
+                *self._base_args("conv:human-takeover"),
+                "--cwd",
+                str(ws),
+                "--mode",
+                "task",
+                "--model",
+                "Neon",
+                "-m",
+                "Initial round creates thread",
+            ]
+        )
+        self.assertEqual(rc1, orbit.EXIT_OK)
+        self.assertEqual(self.server.mode_switches, ["task"])
+        self.assertEqual(self.server.model_switches, ["Neon"])
+        rec1 = orbit.LockedJsonStore(self.data_dir / "sessions.json").get("conv:human-takeover")
+        assert rec1 is not None
+        self.assertEqual(rec1["last_model"], "Neon")
+
+        # Simulate human manually switching Chrome model from Neon -> Carbon mid-thread
+        self.server.active_model = "Carbon"
+        out2 = io.StringIO()
+        err2 = io.StringIO()
+        with contextlib.redirect_stdout(out2), contextlib.redirect_stderr(err2):
+            rc2 = orbit.main(
+                [
+                    *self._base_args("conv:human-takeover"),
+                    "--cwd",
+                    str(ws),
+                    "--model",
+                    "Neon",
+                    "--thinking",
+                    "high",
+                    "-m",
+                    "Follow-up respects manual Carbon switch",
+                ]
+            )
+        self.assertEqual(rc2, orbit.EXIT_OK)
+        self.assertEqual(self.server.model_switches, ["Neon"])
+        self.assertEqual(self.server.thinking_switches, [])
+        self.assertIn("model=Carbon", out2.getvalue())
+        self.assertIn("[SESSION_STATE]: Keeping live browser model 'Carbon'", err2.getvalue())
+        rec2 = orbit.LockedJsonStore(self.data_dir / "sessions.json").get("conv:human-takeover")
+        assert rec2 is not None
+        self.assertEqual(rec2["last_model"], "Carbon")
+        self.assertEqual(rec2["mode"], "task")
+
+        # Passing --apply-settings explicitly overrides existing thread settings
+        out3 = io.StringIO()
+        with contextlib.redirect_stdout(out3):
+            rc3 = orbit.main(
+                [
+                    *self._base_args("conv:human-takeover"),
+                    "--cwd",
+                    str(ws),
+                    "--model",
+                    "Neon",
+                    "--apply-settings",
+                    "-m",
+                    "Explicitly switch back to Neon",
+                ]
+            )
+        self.assertEqual(rc3, orbit.EXIT_OK)
+        self.assertEqual(self.server.model_switches, ["Neon", "Neon"])
+        self.assertIn("model=Neon", out3.getvalue())
+        rec3 = orbit.LockedJsonStore(self.data_dir / "sessions.json").get("conv:human-takeover")
+        assert rec3 is not None
+        self.assertEqual(rec3["last_model"], "Neon")
+
+    def test_explicit_session_warns_when_antigravity_conversation_already_bound(self) -> None:
+        ws = Path(self.tmpdir.name) / "split-ws"
+        ws.mkdir()
+        orbit.LockedJsonStore(self.data_dir / "sessions.json").upsert(
+            "conv:agy-uuid-99",
+            {"thread_url": "https://gemini.google.com/app/existing9999", "mode": "task"},
+        )
+        orig_orbit = os.environ.pop("ORBIT_CONVERSATION_ID", None)
+        orig_agy = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+        os.environ["ANTIGRAVITY_CONVERSATION_ID"] = "agy-uuid-99"
+        try:
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc = orbit.main(
+                    [
+                        *self._base_args("custom-split"),
+                        "--cwd",
+                        str(ws),
+                        "--dry-run",
+                        "-m",
+                        "Check 1:1 warning",
+                    ]
+                )
+            self.assertEqual(rc, orbit.EXIT_OK)
+            self.assertIn("[SESSION_NOTE]: Using explicit --session 'custom-split'", err_buf.getvalue())
+            self.assertIn("conv:agy-uuid-99", err_buf.getvalue())
+        finally:
+            if orig_orbit is not None:
+                os.environ["ORBIT_CONVERSATION_ID"] = orig_orbit
+            if orig_agy is None:
+                os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+            else:
+                os.environ["ANTIGRAVITY_CONVERSATION_ID"] = orig_agy
+
     def test_plugin_manifest_and_skill_md_strict_compliance(self) -> None:
         manifest = json.loads(PLUGIN_JSON.read_text(encoding="utf-8"))
         self.assertEqual(manifest["name"], "orbit")
-        self.assertEqual(manifest["version"], "2.1.2")
+        self.assertEqual(manifest["version"], "2.2.0")
         self.assertFalse(manifest["name"].startswith(("antigravity", "gemini", "claude", "cursor")))
         self.assertFalse(
             manifest["displayName"].lower().startswith(("antigravity", "gemini", "claude", "cursor"))

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -72,6 +73,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--thinking",
         default=None,
         help="Thinking/reasoning effort level (auto, off, low, medium, high, deep, or custom label)",
+    )
+    parser.add_argument(
+        "--apply-settings",
+        action="store_true",
+        help=(
+            "Force re-applying --model/--thinking on an already-bound thread "
+            "instead of preserving live browser state"
+        ),
     )
     parser.add_argument(
         "--context",
@@ -285,6 +294,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         existing = store.get(session_key) or {}
         current_round = int(existing.get("round", 0))
 
+        env_conv = os.environ.get("ORBIT_CONVERSATION_ID") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+        if args.session and env_conv:
+            bound_key = f"conv:{env_conv}"
+            if session_key != bound_key and store.get(bound_key):
+                print(
+                    f"[SESSION_NOTE]: Using explicit --session '{session_key}' instead of bound "
+                    f"Antigravity conversation '{bound_key}'. Omit --session for automatic 1-to-1 binding.",
+                    file=sys.stderr,
+                )
+
         prompt_text = ""
         clean_diff = ""
         bundle_path: Optional[Path] = None
@@ -354,7 +373,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             baseline_count = int(pre_state.get("responseCount", 0))
             baseline_last = str(pre_state.get("lastResponse") or "")
-            applied_thinking = cfg.thinking
+            effective_mode = cfg.mode if is_new_thread else str(existing.get("mode") or cfg.mode)
+            applied_thinking = cfg.thinking if is_new_thread else str(existing.get("thinking") or "auto")
 
             if args.collect_only:
                 baseline_count = max(0, baseline_count - 1)
@@ -371,30 +391,49 @@ def main(argv: Optional[List[str]] = None) -> int:
                     baseline_count = int(pre_state.get("responseCount", 0))
                     baseline_last = str(pre_state.get("lastResponse") or "")
 
-                target_model = cfg.model.strip()
-                if target_model and target_model.lower() not in ("auto", "default", "none"):
-                    switched_ok, switched_model = browser.switch_gemini_model(cdp, selectors, target_model)
-                    if not switched_ok:
-                        print(
-                            f"[MODEL_WARNING]: Could not switch Gemini web model to '{target_model}' "
-                            f"(active='{switched_model or 'unknown'}').",
-                            file=sys.stderr,
+                if is_new_thread or args.apply_settings:
+                    target_model = cfg.model.strip()
+                    if target_model and target_model.lower() not in ("auto", "default", "none"):
+                        switched_ok, switched_model = browser.switch_gemini_model(
+                            cdp, selectors, target_model
                         )
+                        if not switched_ok:
+                            print(
+                                f"[MODEL_WARNING]: Could not switch Gemini web model to '{target_model}' "
+                                f"(active='{switched_model or 'unknown'}').",
+                                file=sys.stderr,
+                            )
+                        pre_state = browser.inspect_page_state(cdp, selectors)
+                        baseline_count = int(pre_state.get("responseCount", 0))
+                        baseline_last = str(pre_state.get("lastResponse") or "")
+
+                    target_thinking = cfg.thinking.strip()
+                    if target_thinking and target_thinking.lower() not in ("auto", "default", "none"):
+                        think_ok, think_label = browser.switch_thinking_level(cdp, selectors, target_thinking)
+                        if not think_ok:
+                            print(
+                                f"[THINKING_WARNING]: No thinking-level control matched '{target_thinking}' "
+                                "on the active Gemini Web UI.",
+                                file=sys.stderr,
+                            )
+                        else:
+                            applied_thinking = think_label
+                else:
                     pre_state = browser.inspect_page_state(cdp, selectors)
                     baseline_count = int(pre_state.get("responseCount", 0))
                     baseline_last = str(pre_state.get("lastResponse") or "")
-
-                target_thinking = cfg.thinking.strip()
-                if target_thinking and target_thinking.lower() not in ("auto", "default", "none"):
-                    think_ok, think_label = browser.switch_thinking_level(cdp, selectors, target_thinking)
-                    if not think_ok:
+                    live_model = str(pre_state.get("activeModel") or "")
+                    if (
+                        args.model
+                        and args.model.strip().lower() not in ("", "auto", "default", "none")
+                        and live_model
+                        and args.model.strip().lower() not in live_model.lower()
+                    ):
                         print(
-                            f"[THINKING_WARNING]: No thinking-level control matched '{target_thinking}' "
-                            "on the active Gemini Web UI.",
+                            f"[SESSION_STATE]: Keeping live browser model '{live_model}' "
+                            "on existing thread (pass --apply-settings to override).",
                             file=sys.stderr,
                         )
-                    else:
-                        applied_thinking = think_label
 
                 if not pre_state.get("activeModel"):
                     pre_state = browser.inspect_page_state(cdp, selectors)
@@ -444,7 +483,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 store.upsert(
                     session_key,
                     {
-                        "mode": cfg.mode,
+                        "mode": effective_mode,
                         "thinking": applied_thinking,
                         "tab_id": target.get("id"),
                         "thread_url": live_href,
@@ -461,7 +500,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 selectors,
                 baseline_count=baseline_count,
                 baseline_last_text=baseline_last,
-                mode=cfg.mode,
+                mode=effective_mode,
                 timeout_sec=cfg.timeout,
             )
 
@@ -484,7 +523,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 },
             )
             print(
-                f"[NEEDS_USER_APPROVAL]: Gemini {cfg.mode} paused on browser confirmation "
+                f"[NEEDS_USER_APPROVAL]: Gemini {effective_mode} paused on browser confirmation "
                 f"('{approval_kw}').\n"
                 f"Thread URL: {effective_thread_url}\n"
                 "Approve in Reviewer Chrome, then re-run with --collect-only.",
@@ -503,7 +542,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         record = store.upsert(
             session_key,
             {
-                "mode": cfg.mode,
+                "mode": effective_mode,
                 "thinking": applied_thinking,
                 "tab_id": target.get("id"),
                 "thread_url": effective_thread_url,
@@ -517,7 +556,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         print(reply_text)
         print(
-            f"\n<!-- orbit: session={session_key} round={record['round']} mode={cfg.mode} "
+            f"\n<!-- orbit: session={session_key} round={record['round']} mode={effective_mode} "
             f"model={active_model or 'unknown'} thread={effective_thread_url} -->"
         )
         return EXIT_OK

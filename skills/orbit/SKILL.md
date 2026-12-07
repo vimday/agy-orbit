@@ -35,9 +35,9 @@ python3 "$ORBIT_PY" --cwd "$PWD" --context none -m "Checked line 84 locally; tes
 
 Run `orbit.py` asynchronously via `run_command` (with `--cwd "$PWD"`) so multi-minute Task or Deep Think runs do not time out:
 
-1. **Frame your ask clearly** when piping `-m`: specify the review angle (`code-review`, `plan-grill`, `research-audit`), what local checks already ran, and what decision boundaries require human sign-off.
-2. **Verify every critique locally** before editing code. Fix genuine bugs and re-test; push back with file/line/test counter-evidence (`--context none`) if Gemini Web misreads an invariant.
-3. **Iterate across milestones** on the same 1-to-1 bound thread until changes converge cleanly, or **halt immediately and ask the user** when hitting an architectural fork, a high-risk boundary (production deploy, live params, destructive migration, holdout data), or diminishing returns (~6–8 rounds).
+1. **Strict 1-to-1 binding (omit `--session` inside Antigravity)**: Orbit automatically binds via `ANTIGRAVITY_CONVERSATION_ID` (`conv:<uuid>`) so every Antigravity conversation (even after `/compact`) stays paired with one Gemini Web thread. Never pass custom `--session` names unless intentionally spawning a separate side-thread outside the primary conversation.
+2. **Create-once settings & human takeover**: `--mode`, `--model`, and `--thinking` take effect when creating a new thread. On follow-up rounds of an existing thread, Orbit **preserves whatever model/thinking level the browser currently has**—if the human manually switches `Neon -> Carbon` in Chrome, Orbit continues on `Carbon` without resetting it (pass `--apply-settings` only if explicitly asked to force an override).
+3. **Verify & iterate**: Verify every Gemini critique locally before editing; fix valid bugs and re-test; rebut inaccuracies via `--context none`. Halt immediately for human sign-off on architectural forks, risk boundaries, or diminishing returns (~6–8 rounds).
 
 ## Exit Codes & Context Modes
 
