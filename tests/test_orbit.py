@@ -78,6 +78,18 @@ class MockCDPServer:
         self.mode_toggle_present: bool = True
         self.active_mode: str = "chat"
         self._open_menu_kind: str = ""
+        self.chrome_error_navs_remaining: int = 0
+        self.chrome_error_text: str = "ERR_CONNECTION_CLOSED"
+        self.upload_probe_status: str = "attached"
+        self.upload_error_tooltip: str = ""
+        self.clear_uploads_clears_error: bool = True
+        self.send_ready_after: int = 0
+        self._send_polls: int = 0
+        self.send_button_disabled: bool = False
+        self.send_button_tooltip: str = ""
+        self.send_clicks_ignored: bool = False
+        self.file_input_nodes: Optional[List[Dict[str, Any]]] = None
+        self.inspected_tab_ids: List[str] = []
 
         self._ws_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._ws_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -112,10 +124,13 @@ class MockCDPServer:
                     raw_url = urllib.parse.unquote(self.path.split("/json/new?", 1)[1])
                     idx = len(parent.tabs) + 1
                     tab_id = f"tab-{idx:04d}"
+                    init_url = (
+                        "chrome-error://chromewebdata/" if parent.chrome_error_navs_remaining > 0 else raw_url
+                    )
                     tab = {
                         "id": tab_id,
                         "type": "page",
-                        "url": raw_url,
+                        "url": init_url,
                         "webSocketDebuggerUrl": f"ws://127.0.0.1:{parent.ws_port}/devtools/page/{tab_id}",
                         "_responses": [],
                     }
@@ -242,11 +257,33 @@ class MockCDPServer:
 
                 if method == "Page.navigate":
                     url = params["url"]
-                    tab["url"] = url
                     self.navigated_urls.append(url)
+                    if self.chrome_error_navs_remaining > 0:
+                        self.chrome_error_navs_remaining -= 1
+                    tab["url"] = (
+                        "chrome-error://chromewebdata/" if self.chrome_error_navs_remaining > 0 else url
+                    )
+                    self.send_button_disabled = False
+                    self.send_button_tooltip = ""
                     self._ws_send(conn, json.dumps({"id": req_id, "result": {}}))
                 elif method == "DOM.getDocument":
                     self._ws_send(conn, json.dumps({"id": req_id, "result": {"root": {"nodeId": 1}}}))
+                elif method == "DOM.querySelectorAll":
+                    ids = (
+                        [int(n["nodeId"]) for n in self.file_input_nodes]
+                        if self.file_input_nodes is not None
+                        else []
+                    )
+                    self._ws_send(conn, json.dumps({"id": req_id, "result": {"nodeIds": ids}}))
+                elif method == "DOM.getAttributes":
+                    nid = int(params.get("nodeId", 0))
+                    attrs: List[str] = []
+                    if self.file_input_nodes:
+                        for node in self.file_input_nodes:
+                            if int(node["nodeId"]) == nid:
+                                attrs = ["accept", str(node.get("accept", ""))]
+                                break
+                    self._ws_send(conn, json.dumps({"id": req_id, "result": {"attributes": attrs}}))
                 elif method == "DOM.querySelector":
                     self._ws_send(
                         conn, json.dumps({"id": req_id, "result": {"nodeId": self.query_selector_node_id}})
@@ -313,29 +350,76 @@ class MockCDPServer:
         if "document.execCommand" in expr:
             return False
         if "composerProbes" in expr:
+            self.inspected_tab_ids.append(str(tab.get("id", "")))
             return {
                 "pathPattern": "/app/<REDACTED_THREAD_ID>",
                 "composerProbes": [{"selector": "div.ql-editor", "totalMatches": 1, "visibleMatches": 1}],
                 "activeModel": self.active_model,
+                "sendButtonState": "disabled" if self.send_button_disabled else "ready",
+                "sendButtonTooltip": self.send_button_tooltip,
+                "userQueryCount": len(tab["_responses"]),
+                "responseCount": len(tab["_responses"]),
                 "fileInputCount": 1 if self.query_selector_node_id else 0,
             }
         if "hasComposer" in expr and "responseCount" in expr:
             self._state_polls += 1
             hydrated = self._state_polls > self.hydrate_after
             resps: List[str] = tab["_responses"]
+            is_chrome_err = self.chrome_error_navs_remaining > 0 or str(tab.get("url", "")).startswith(
+                "chrome-error://"
+            )
+            if is_chrome_err:
+                return {
+                    "href": "chrome-error://chromewebdata/",
+                    "signedOut": False,
+                    "hasComposer": False,
+                    "composerLength": 0,
+                    "isGenerating": False,
+                    "hasStopButton": False,
+                    "hasProgress": False,
+                    "responseCount": len(resps),
+                    "lastResponse": resps[-1] if resps else "",
+                    "userQueryCount": len(resps),
+                    "lastUserQuery": "",
+                    "activeModel": "",
+                    "sendButtonState": "missing",
+                    "sendButtonTooltip": "",
+                    "approvalPrompt": None,
+                    "errorBanner": None,
+                    "chromeError": self.chrome_error_text,
+                }
+            btn_state = "disabled" if self.send_button_disabled else "ready"
+            if self.send_ready_after > 0 and self._send_polls < self.send_ready_after:
+                btn_state = "missing"
             return {
                 "href": tab["url"],
                 "signedOut": False,
                 "hasComposer": True,
-                "isGenerating": False,
-                "hasStopButton": False,
+                "composerLength": len("".join(cur_buf).strip()),
+                "isGenerating": bool(tab.get("_is_generating", False)),
+                "hasStopButton": bool(tab.get("_is_generating", False)),
                 "hasProgress": False,
                 "responseCount": len(resps),
                 "lastResponse": resps[-1] if resps else "",
+                "userQueryCount": len(resps),
+                "lastUserQuery": "",
                 "activeModel": self.active_model if hydrated else "",
+                "sendButtonState": btn_state,
+                "sendButtonTooltip": self.send_button_tooltip,
                 "approvalPrompt": self.approval_keyword,
                 "errorBanner": self.error_banner,
+                "chromeError": "",
             }
+        if "orbitClearUploads" in expr:
+            if self.clear_uploads_clears_error:
+                self.send_button_disabled = False
+                self.send_button_tooltip = ""
+            return True
+        if "orbitUploadProbe" in expr:
+            if self.upload_probe_status == "failed":
+                self.send_button_disabled = True
+                self.send_button_tooltip = self.upload_error_tooltip or "请先移除上传失败的内容再提交"
+            return {"status": self.upload_probe_status, "tooltip": self.send_button_tooltip}
         if "取消代码导入" in expr:
             self._import_dialog_open = False
             self._import_input_focused = False
@@ -435,14 +519,23 @@ class MockCDPServer:
             if not preserve:
                 cur_buf.clear()
             return "nonempty" if (preserve and self._repo_attached) else "ok"
+        if "dispatchEvent" in expr and "insertText" in expr and "execCommand" not in expr:
+            return True
         if "send-button" in expr:
+            self._send_polls += 1
+            if self.send_button_disabled:
+                return {"status": "disabled", "tooltip": self.send_button_tooltip}
+            if self._send_polls <= self.send_ready_after:
+                return {"status": "missing", "tooltip": ""}
+            if self.send_clicks_ignored:
+                return {"status": "clicked", "tooltip": ""}
             self.submitted_chunks.append("".join(cur_buf))
             cur_buf.clear()
             if not orbit.extract_thread_id(tab["url"]):
                 tab["url"] = f"https://gemini.google.com/app/threadid_{tab['id'].replace('-', '')}"
             reply = self.reply_queue.pop(0) if self.reply_queue else self.default_reply
             tab["_responses"].append(reply)
-            return True
+            return {"status": "clicked", "tooltip": ""}
         return None
 
 
@@ -457,17 +550,33 @@ class OrbitTests(unittest.TestCase):
         os.environ["ALL_PROXY"] = "socks5://127.0.0.1:1"
 
         self._orig_poll = orbit_browser.poll_for_response
+        self._orig_submit = orbit_browser.submit_prompt
+        self._orig_wait = orbit_browser.wait_for_composer
         self._orig_sleep = time.sleep
 
         def fast_poll(*args: Any, **kwargs: Any) -> Any:
             kwargs["poll_interval"] = 0.02
             return self._orig_poll(*args, **kwargs)
 
+        def fast_submit(*args: Any, **kwargs: Any) -> Any:
+            kwargs.setdefault("send_wait", 0.5)
+            kwargs.setdefault("verify_wait", 0.4)
+            return self._orig_submit(*args, **kwargs)
+
+        def fast_wait(*args: Any, **kwargs: Any) -> Any:
+            if "timeout" in kwargs and float(kwargs["timeout"]) > 1.5:
+                kwargs["timeout"] = 1.5
+            return self._orig_wait(*args, **kwargs)
+
         orbit_browser.poll_for_response = fast_poll
+        orbit_browser.submit_prompt = fast_submit
+        orbit_browser.wait_for_composer = fast_wait
         time.sleep = lambda s: self._orig_sleep(min(float(s), 0.02))
 
     def tearDown(self) -> None:
         orbit_browser.poll_for_response = self._orig_poll
+        orbit_browser.submit_prompt = self._orig_submit
+        orbit_browser.wait_for_composer = self._orig_wait
         time.sleep = self._orig_sleep
         for k, v in self.orig_env.items():
             if v is None:
@@ -1304,10 +1413,171 @@ assert(!matchesApprovalKw("这是一段很长很长的包含允许一次的说�
             else:
                 os.environ["ANTIGRAVITY_CONVERSATION_ID"] = orig_agy
 
+    def test_wait_for_composer_recovers_from_chrome_error_and_reports_persistent_error(self) -> None:
+        ws = Path(self.tmpdir.name) / "chrome-err-ws"
+        ws.mkdir()
+
+        self.server.chrome_error_navs_remaining = 2
+        self.server.reply_queue.append("Recovered after transient chrome-error.")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = orbit.main(
+                [*self._base_args("conv:chrome-err-ok"), "--cwd", str(ws), "-m", "Transient error retry"]
+            )
+        self.assertEqual(rc, orbit.EXIT_OK)
+        self.assertIn("Recovered after transient chrome-error.", out.getvalue())
+        self.assertGreaterEqual(len(self.server.navigated_urls), 2)
+
+        self.server.chrome_error_navs_remaining = 10
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc_fail = orbit.main(
+                [*self._base_args("conv:chrome-err-fail"), "--cwd", str(ws), "-m", "Persistent chrome error"]
+            )
+        self.assertEqual(rc_fail, orbit.EXIT_ERROR)
+        self.assertIn("reload retries", err_buf.getvalue())
+        self.assertIn("ERR_CONNECTION_CLOSED", err_buf.getvalue())
+        self.assertIsNone(orbit.LockedJsonStore(self.data_dir / "sessions.json").get("conv:chrome-err-fail"))
+
+    def test_submit_waits_for_delayed_send_button_and_fails_fast_when_unsent(self) -> None:
+        ws = Path(self.tmpdir.name) / "send-verify-ws"
+        ws.mkdir()
+
+        self.server.send_ready_after = 2
+        self.server.reply_queue.append("Delayed send button clicked OK.")
+        rc_ok = orbit.main(
+            [*self._base_args("conv:send-wait"), "--cwd", str(ws), "-m", "Wait for send button"]
+        )
+        self.assertEqual(rc_ok, orbit.EXIT_OK)
+        self.assertEqual(len(self.server.submitted_chunks), 1)
+
+        rec_before = orbit.LockedJsonStore(self.data_dir / "sessions.json").get("conv:send-wait")
+        assert rec_before is not None
+        self.assertEqual(rec_before["round"], 1)
+
+        self.server.send_ready_after = 0
+        self.server._send_polls = 0
+        self.server.send_clicks_ignored = True
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc_unsent = orbit.main(
+                [*self._base_args("conv:send-wait"), "--cwd", str(ws), "-m", "Silent click ignored test"]
+            )
+        self.assertEqual(rc_unsent, orbit.EXIT_ERROR)
+        self.assertIn("could not be verified", err_buf.getvalue())
+        rec_after = orbit.LockedJsonStore(self.data_dir / "sessions.json").get("conv:send-wait")
+        assert rec_after is not None
+        self.assertEqual(rec_after["round"], 1)
+
+    def test_failed_upload_cleans_up_ghost_state_and_falls_back_inline(self) -> None:
+        repo = Path(self.tmpdir.name) / "ghost-upload-repo"
+        repo.mkdir()
+        subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True
+        )
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+        (repo / "mod.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "mod.py"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+        (repo / "mod.py").write_text("x = 2\n", encoding="utf-8")
+
+        self.server.reply_queue.extend(["Round 1 bound.", "Round 2 inline fallback after ghost reload."])
+        rc1 = orbit.main(
+            [
+                *self._base_args("conv:ghost-up"),
+                "--cwd",
+                str(repo),
+                "--context",
+                "none",
+                "-m",
+                "Init bound tab",
+            ]
+        )
+        self.assertEqual(rc1, orbit.EXIT_OK)
+
+        self.server.upload_probe_status = "failed"
+        self.server.clear_uploads_clears_error = False
+        self.server.file_input_nodes = [
+            {"nodeId": 10, "accept": "image/*,video/*"},
+            {"nodeId": 42, "accept": ".txt,.md,.py"},
+        ]
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc2 = orbit.main(
+                [
+                    *self._base_args("conv:ghost-up"),
+                    "--cwd",
+                    str(repo),
+                    "--context",
+                    "upload",
+                    "-m",
+                    "Send with ghost upload recovery",
+                ]
+            )
+        self.assertEqual(rc2, orbit.EXIT_OK)
+        self.assertEqual(self.server.upload_calls[0]["nodeId"], 42)
+        self.assertIn("[UPLOAD_WARNING]", err_buf.getvalue())
+        self.assertTrue(self.server.navigated_urls)
+        sent = self.server.submitted_chunks[-1]
+        self.assertNotIn("Full local diff attached as", sent)
+        self.assertIn("+x = 2", sent)
+
+    def test_collect_only_blocks_stale_reply_when_in_flight(self) -> None:
+        ws = Path(self.tmpdir.name) / "stale-collect-ws"
+        ws.mkdir()
+        self.server.reply_queue.append("Round 1 reply.")
+        rc1 = orbit.main([*self._base_args("conv:stale"), "--cwd", str(ws), "-m", "Round 1 prompt"])
+        self.assertEqual(rc1, orbit.EXIT_OK)
+
+        rec1 = orbit.LockedJsonStore(self.data_dir / "sessions.json").get("conv:stale")
+        assert rec1 is not None
+        orbit.LockedJsonStore(self.data_dir / "sessions.json").upsert(
+            "conv:stale",
+            {
+                "round": 2,
+                "last_state": "IN_FLIGHT",
+                "baseline_response_count": 1,
+                "baseline_reply_hash": rec1["last_reply_hash"],
+            },
+        )
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc_stale = orbit.main([*self._base_args("conv:stale"), "--cwd", str(ws), "--collect-only"])
+        self.assertEqual(rc_stale, orbit.EXIT_ERROR)
+        self.assertIn("[STALE_REPLY]", err_buf.getvalue())
+
+    def test_doctor_and_inspect_dom_target_bound_session_tab(self) -> None:
+        ws = Path(self.tmpdir.name) / "bound-diag-ws"
+        ws.mkdir()
+        self.server.reply_queue.extend(["Tab 1 OK.", "Tab 2 OK."])
+        self.assertEqual(orbit.main([*self._base_args("conv:diag-1"), "--cwd", str(ws), "-m", "Tab 1"]), 0)
+        self.assertEqual(orbit.main([*self._base_args("conv:diag-2"), "--cwd", str(ws), "-m", "Tab 2"]), 0)
+
+        rec2 = orbit.LockedJsonStore(self.data_dir / "sessions.json").get("conv:diag-2")
+        assert rec2 is not None
+        tab2_id = str(rec2["tab_id"])
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc_dom = orbit.main([*self._base_args("conv:diag-2"), "--cwd", str(ws), "--inspect-dom"])
+        self.assertEqual(rc_dom, orbit.EXIT_OK)
+        self.assertEqual(self.server.inspected_tab_ids[-1], tab2_id)
+
+        self.server.send_button_disabled = True
+        self.server.send_button_tooltip = "请先移除上传失败的内容再提交"
+        doc_out = io.StringIO()
+        doc_err = io.StringIO()
+        with contextlib.redirect_stdout(doc_out), contextlib.redirect_stderr(doc_err):
+            rc_doc = orbit.main([*self._base_args("conv:diag-2"), "--cwd", str(ws), "--doctor"])
+        self.assertEqual(rc_doc, orbit.EXIT_OK)
+        self.assertIn(str(rec2["thread_url"]), doc_out.getvalue())
+        self.assertIn("[UPLOAD_WARNING]", doc_err.getvalue())
+
     def test_plugin_manifest_and_skill_md_strict_compliance(self) -> None:
         manifest = json.loads(PLUGIN_JSON.read_text(encoding="utf-8"))
         self.assertEqual(manifest["name"], "orbit")
-        self.assertEqual(manifest["version"], "2.2.0")
+        self.assertEqual(manifest["version"], "2.2.1")
         self.assertFalse(manifest["name"].startswith(("antigravity", "gemini", "claude", "cursor")))
         self.assertFalse(
             manifest["displayName"].lower().startswith(("antigravity", "gemini", "claude", "cursor"))

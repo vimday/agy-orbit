@@ -34,6 +34,19 @@ THINKING_LEVEL_ALIASES: Dict[str, List[str]] = {
     "deep": ["Deep Think", "Deep", "深度思考", "最高", "高", "超级详尽"],
 }
 
+FAILED_UPLOAD_KEYWORDS: Tuple[str, ...] = (
+    "上传失败",
+    "上傳失敗",
+    "failed upload",
+    "remove failed",
+    "couldn't upload",
+    "could not upload",
+    "unable to upload",
+    "upload failed",
+    "upload error",
+    "アップロードに失敗",
+)
+
 DEFAULT_SENSITIVE_GLOBS: List[str] = [
     ".env",
     ".env.*",
@@ -83,6 +96,8 @@ DEFAULT_SELECTORS: Dict[str, Any] = {
     "send_button": [
         "button.send-button",
         'button[data-testid="send-button"]',
+        '[data-test-id="send-button-container"] button',
+        "gem-icon-button.send-button button",
         'button[aria-label*="Send" i]',
         'button[aria-label*="发送"]',
         'button[aria-label*="傳送"]',

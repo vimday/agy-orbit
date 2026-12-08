@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import sys
@@ -212,6 +213,14 @@ def _resolve_message_text(args: argparse.Namespace) -> str:
     return text
 
 
+def _reply_hash(text: str) -> str:
+    """Return SHA-256 hex digest of normalized reply text, or empty string."""
+    normalized = text.strip()
+    if not normalized:
+        return ""
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     """Execute Orbit CLI command and return exit code (0=ok, 2=error, 15=secret blocked)."""
     ensure_utf8_stdio()
@@ -253,9 +262,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             return EXIT_OK
 
     try:
+        existing = store.get(session_key) or {}
+
         if args.doctor or args.inspect_dom:
             info = ensure_reviewer_browser(cfg.port, cfg.profile_dir, auto_launch=not args.no_auto_launch)
-            target, _, _ = open_or_reuse_tab(cfg.port, None, reuse_any_gemini=True)
+            target, _, expected_thread_url = open_or_reuse_tab(
+                cfg.port, existing if existing else None, reuse_any_gemini=True
+            )
             ws_url = target.get("webSocketDebuggerUrl")
             if not isinstance(ws_url, str) or not ws_url:
                 raise CDPError("No webSocketDebuggerUrl on target page")
@@ -265,7 +278,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                     diag = browser.inspect_dom_diagnostics(cdp, selectors)
                     print(json.dumps(diag, indent=2, ensure_ascii=False))
                     return EXIT_OK
-                state = browser.wait_for_composer(cdp, selectors, timeout=20.0)
+                state = browser.wait_for_composer(
+                    cdp,
+                    selectors,
+                    timeout=20.0,
+                    expected_url=expected_thread_url or GEMINI_APP_URL,
+                )
                 active_model = str(state.get("activeModel") or "unknown")
                 print(
                     f"[1/2] Connected to {info.get('Browser', 'Chromium')} "
@@ -276,6 +294,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                     f"(signed in: OK, active_model={active_model}, "
                     f"configured={{mode={cfg.mode}, model={cfg.model}, thinking={cfg.thinking}}})"
                 )
+                tooltip = str(state.get("sendButtonTooltip") or "")
+                if browser.is_failed_upload_tooltip(tooltip):
+                    print(
+                        f"[UPLOAD_WARNING]: Send button on active tab is disabled ({tooltip}).",
+                        file=sys.stderr,
+                    )
                 expected_m = cfg.expect_model or (
                     cfg.model if cfg.model.lower() not in ("auto", "default", "none") else ""
                 )
@@ -291,7 +315,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                     )
             return EXIT_OK
 
-        existing = store.get(session_key) or {}
         current_round = int(existing.get("round", 0))
 
         env_conv = os.environ.get("ORBIT_CONVERSATION_ID") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
@@ -361,7 +384,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         with CDPSession(ws_url, timeout=30.0) as cdp:
             cdp.call("Page.enable")
-            pre_state = browser.wait_for_composer(cdp, selectors, timeout=30.0)
+            pre_state = browser.wait_for_composer(
+                cdp,
+                selectors,
+                timeout=30.0,
+                expected_url=expected_thread_url or GEMINI_APP_URL,
+            )
 
             if expected_thread_url:
                 expected_tid = extract_thread_id(expected_thread_url)
@@ -369,7 +397,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if expected_tid and live_tid != expected_tid:
                     cdp.call("Page.navigate", {"url": expected_thread_url})
                     time.sleep(1.0)
-                    pre_state = browser.wait_for_composer(cdp, selectors, timeout=30.0)
+                    pre_state = browser.wait_for_composer(
+                        cdp,
+                        selectors,
+                        timeout=30.0,
+                        expected_url=expected_thread_url,
+                    )
 
             baseline_count = int(pre_state.get("responseCount", 0))
             baseline_last = str(pre_state.get("lastResponse") or "")
@@ -377,9 +410,66 @@ def main(argv: Optional[List[str]] = None) -> int:
             applied_thinking = cfg.thinking if is_new_thread else str(existing.get("thinking") or "auto")
 
             if args.collect_only:
-                baseline_count = max(0, baseline_count - 1)
-                baseline_last = ""
+                last_state = str(existing.get("last_state") or "")
+                if last_state in ("IN_FLIGHT", "NEEDS_USER_APPROVAL") and (
+                    "baseline_reply_hash" in existing or "baseline_response_count" in existing
+                ):
+                    saved_base_count = int(existing.get("baseline_response_count", 0))
+                    saved_base_hash = str(existing.get("baseline_reply_hash") or "")
+                    live_last = str(pre_state.get("lastResponse") or "").strip()
+                    live_hash = _reply_hash(live_last)
+                    live_count = int(pre_state.get("responseCount", 0))
+                    has_newer = bool(live_last) and (
+                        live_count > saved_base_count
+                        or (bool(saved_base_hash) and live_hash != saved_base_hash)
+                        or (not saved_base_hash and bool(live_last))
+                    )
+                    if has_newer:
+                        baseline_count = saved_base_count
+                        baseline_last = ""
+                    elif pre_state.get("isGenerating") or pre_state.get("approvalPrompt"):
+                        baseline_count = saved_base_count
+                        baseline_last = live_last
+                    else:
+                        print(
+                            f"[STALE_REPLY]: No new Gemini response found for round {next_round} at "
+                            f"{pre_state.get('href', GEMINI_APP_URL)} "
+                            "(latest reply matches previous completed round; "
+                            f"composer_chars={pre_state.get('composerLength', 0)}).",
+                            file=sys.stderr,
+                        )
+                        return EXIT_ERROR
+                else:
+                    live_last = str(pre_state.get("lastResponse") or "").strip()
+                    if (
+                        last_state == "OK"
+                        and existing.get("last_reply_hash")
+                        and _reply_hash(live_last) == str(existing.get("last_reply_hash"))
+                    ):
+                        print(
+                            f"[COLLECT_NOTE]: Re-collecting already-completed round {next_round} "
+                            "reply (no newer turn in browser).",
+                            file=sys.stderr,
+                        )
+                    baseline_count = max(0, baseline_count - 1)
+                    baseline_last = ""
             else:
+                if browser.is_failed_upload_tooltip(str(pre_state.get("sendButtonTooltip") or "")):
+                    if browser.recover_failed_upload_state(cdp, selectors, expected_url=expected_thread_url):
+                        print(
+                            "[UPLOAD_WARNING]: Cleared stuck failed-upload state on bound Gemini thread "
+                            "before sending.",
+                            file=sys.stderr,
+                        )
+                        pre_state = browser.inspect_page_state(cdp, selectors)
+                        baseline_count = int(pre_state.get("responseCount", 0))
+                        baseline_last = str(pre_state.get("lastResponse") or "")
+                    else:
+                        print(
+                            "[UPLOAD_WARNING]: Bound Gemini thread still shows a failed upload "
+                            "attachment lock.",
+                            file=sys.stderr,
+                        )
                 if is_new_thread:
                     if not browser.switch_gemini_mode(cdp, selectors, cfg.mode):
                         print(
@@ -467,6 +557,22 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if bundle_path is not None:
                     uploaded = browser.upload_attachment_via_cdp(cdp, selectors, bundle_path)
                     if not uploaded:
+                        print(
+                            f"[UPLOAD_WARNING]: Could not attach '{bundle_path.name}' via CDP; "
+                            "falling back to inline diff snippet.",
+                            file=sys.stderr,
+                        )
+                        post_upload_state = browser.inspect_page_state(cdp, selectors)
+                        if browser.is_failed_upload_tooltip(
+                            str(post_upload_state.get("sendButtonTooltip") or "")
+                        ) and browser.recover_failed_upload_state(
+                            cdp, selectors, expected_url=expected_thread_url
+                        ):
+                            pre_state = browser.inspect_page_state(cdp, selectors)
+                            baseline_count = int(pre_state.get("responseCount", 0))
+                            baseline_last = str(pre_state.get("lastResponse") or "")
+                        marker = f"*(Full local diff attached as `{bundle_path.name}`.)*"
+                        prompt_text = prompt_text.replace(f"\n\n{marker}", "").replace(marker, "")
                         fallback_diff = clean_diff[:8000]
                         if fallback_diff:
                             prompt_text += f"\n```diff\n{fallback_diff}\n```\n"
@@ -488,6 +594,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "tab_id": target.get("id"),
                         "thread_url": live_href,
                         "round": next_round,
+                        "last_state": "IN_FLIGHT",
+                        "baseline_response_count": baseline_count,
+                        "baseline_reply_hash": _reply_hash(baseline_last),
                         "repo": git_snap["repo_url"],
                         "branch": git_snap["branch"],
                         "last_commit": git_snap["commit"],
@@ -549,6 +658,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "round": next_round,
                 "last_state": "OK",
                 "last_model": active_model,
+                "last_reply_hash": _reply_hash(reply_text),
                 "last_commit": git_snap["commit"],
                 "last_fingerprint": git_snap["fingerprint"],
             },

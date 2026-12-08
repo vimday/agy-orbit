@@ -9,8 +9,8 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .cdp import CDPError, CDPSession
-from .constants import GEMINI_APP_URL, THINKING_LEVEL_ALIASES
+from .cdp import CDPError, CDPSession, extract_thread_id
+from .constants import FAILED_UPLOAD_KEYWORDS, GEMINI_APP_URL, THINKING_LEVEL_ALIASES
 
 
 def inspect_page_state(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[str, Any]:
@@ -220,18 +220,73 @@ def inspect_page_state(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[str, 
         }}
       }}
 
+      const userQueries = Array.from(document.querySelectorAll('user-query, [data-message-author-role="user"]'));
+      const userQueryCount = userQueries.length;
+      const lastUQ = userQueries.length ? userQueries[userQueries.length - 1] : null;
+      const lastUserQuery = lastUQ ? (lastUQ.innerText || "").trim().slice(0, 160) : "";
+      const composerLength = composer ? (composer.innerText || "").trim().length : 0;
+
+      const resolveDescribedTooltip = (el) => {{
+        if (!el) return "";
+        const idAttr = el.getAttribute("aria-describedby") || "";
+        if (!idAttr) return "";
+        const parts = [];
+        for (const tid of idAttr.split(/\\s+/)) {{
+          if (!tid) continue;
+          const tipNode = document.getElementById(tid);
+          const t = tipNode ? (tipNode.textContent || "").trim() : "";
+          if (t) parts.push(t);
+        }}
+        return parts.join(" ").trim();
+      }};
+
+      let sendButtonState = "missing";
+      let sendButtonTooltip = "";
+      for (const sel of (cfg.send_button || [])) {{
+        for (const btn of document.querySelectorAll(sel)) {{
+          if (!isVisible(btn)) continue;
+          const host = btn.closest('gem-icon-button, [data-test-id="send-button-container"]');
+          const container = btn.closest('[data-test-id="send-button-container"]');
+          const isDisabled = Boolean(
+            btn.disabled ||
+            btn.getAttribute("aria-disabled") === "true" ||
+            (host && (host.getAttribute("aria-disabled") === "true" || host.classList.contains("disabled"))) ||
+            (container && (container.getAttribute("aria-disabled") === "true" || container.classList.contains("disabled")))
+          );
+          sendButtonState = isDisabled ? "disabled" : "ready";
+          sendButtonTooltip = resolveDescribedTooltip(btn) || resolveDescribedTooltip(host) || resolveDescribedTooltip(container);
+          break;
+        }}
+        if (sendButtonState !== "missing") break;
+      }}
+
+      let chromeError = "";
+      const errFrame = document.querySelector("#main-frame-error, .interstitial-wrapper");
+      if (href.startsWith("chrome-error://") || errFrame) {{
+        const codeEl = document.querySelector(".error-code");
+        const msgEl = document.querySelector("#main-message");
+        const rawErr = ((codeEl && codeEl.innerText) || (msgEl && msgEl.innerText) || bodyText || href).trim().replace(/\\s+/g, " ");
+        chromeError = rawErr.slice(0, 160);
+      }}
+
       return {{
         href,
         signedOut,
         hasComposer: Boolean(composer),
+        composerLength,
         isGenerating: Boolean(stopBtn) || Boolean(progressNode),
         hasStopButton: Boolean(stopBtn),
         hasProgress: Boolean(progressNode),
         responseCount: responses.length,
         lastResponse: responses.length > 0 ? responses[responses.length - 1] : "",
+        userQueryCount,
+        lastUserQuery,
         activeModel,
+        sendButtonState,
+        sendButtonTooltip,
         approvalPrompt,
-        errorBanner
+        errorBanner,
+        chromeError
       }};
     }})()
     """
@@ -246,20 +301,62 @@ def inspect_dom_diagnostics(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[
     js = f"""
     (() => {{
       const cfg = {json.dumps(selectors)};
+      const isVis = (el) => {{
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      }};
       const probe = (sels) => sels.map(sel => ({{
         selector: sel,
         totalMatches: document.querySelectorAll(sel).length,
-        visibleMatches: Array.from(document.querySelectorAll(sel)).filter(el => {{
-          const r = el.getBoundingClientRect();
-          return r.width > 0 && r.height > 0;
-        }}).length
+        visibleMatches: Array.from(document.querySelectorAll(sel)).filter(isVis).length
       }}));
+      const pickVis = (sels) => {{
+        for (const sel of sels) {{
+          for (const el of document.querySelectorAll(sel)) {{
+            if (isVis(el)) return el;
+          }}
+        }}
+        return null;
+      }};
+      const resolveTip = (el) => {{
+        if (!el) return "";
+        const idAttr = el.getAttribute("aria-describedby") || "";
+        if (!idAttr) return "";
+        const parts = [];
+        for (const tid of idAttr.split(/\\s+/)) {{
+          if (!tid) continue;
+          const n = document.getElementById(tid);
+          const t = n ? (n.textContent || "").trim() : "";
+          if (t) parts.push(t);
+        }}
+        return parts.join(" ").trim();
+      }};
       const fileInputs = document.querySelectorAll('input[type="file"]').length;
+      const composerEl = pickVis(cfg.composer || []);
+      const composerCharCount = composerEl ? (composerEl.innerText || "").trim().length : 0;
+      let sendButtonState = "missing";
+      let sendButtonTooltip = "";
+      for (const sel of (cfg.send_button || [])) {{
+        for (const btn of document.querySelectorAll(sel)) {{
+          if (!isVis(btn)) continue;
+          const host = btn.closest('gem-icon-button, [data-test-id="send-button-container"]');
+          const container = btn.closest('[data-test-id="send-button-container"]');
+          const isDis = Boolean(
+            btn.disabled ||
+            btn.getAttribute("aria-disabled") === "true" ||
+            (host && (host.getAttribute("aria-disabled") === "true" || host.classList.contains("disabled"))) ||
+            (container && (container.getAttribute("aria-disabled") === "true" || container.classList.contains("disabled")))
+          );
+          sendButtonState = isDis ? "disabled" : "ready";
+          sendButtonTooltip = resolveTip(btn) || resolveTip(host) || resolveTip(container);
+          break;
+        }}
+        if (sendButtonState !== "missing") break;
+      }}
       let activeModel = "";
       for (const sel of (cfg.model_selector || [])) {{
         for (const el of document.querySelectorAll(sel)) {{
-          const r = el.getBoundingClientRect();
-          if (r.width <= 0 || r.height <= 0) continue;
+          if (!isVis(el)) continue;
           const txt = (el.innerText || el.getAttribute("aria-label") || "").trim().replace(/\\s+/g, " ");
           if (txt && txt.length <= 60) {{
             activeModel = txt;
@@ -286,6 +383,13 @@ def inspect_dom_diagnostics(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[
         responseProbes: probe(cfg.response_containers),
         thinkingProbes: probe(cfg.thinking_selector || []),
         activeModel,
+        composerCharCount,
+        sendButtonState,
+        sendButtonTooltip,
+        userQueryCount: document.querySelectorAll('user-query, [data-message-author-role="user"]').length,
+        responseCount: document.querySelectorAll('model-response, [data-message-author-role="model"]').length,
+        isGenerating: Boolean(pickVis(cfg.stop_button || []) || pickVis(cfg.progress_indicators || [])),
+        documentVisibility: document.visibilityState || "",
         fileInputCount: fileInputs,
         visibleButtonsSample: visibleButtons
       }};
@@ -295,15 +399,65 @@ def inspect_dom_diagnostics(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[
     return res if isinstance(res, dict) else {}
 
 
+def is_failed_upload_tooltip(tooltip: str) -> bool:
+    """Return True when a disabled send tooltip indicates a failed attachment upload."""
+    low = tooltip.strip().lower()
+    if not low:
+        return False
+    return any(kw.lower() in low for kw in FAILED_UPLOAD_KEYWORDS)
+
+
+def clear_failed_uploads(cdp: CDPSession) -> bool:
+    """Clear failed/stale attachment chips and reset non-empty file inputs on the page."""
+    js = """
+    (() => {
+      /* orbitClearUploads */
+      let acted = false;
+      const previewRootSel = '.attachment-preview-wrapper, uploader-file-preview, file-preview, [data-test-id*="file-preview"]';
+      const removeKw = /remove|delete|cancel|close|移除|删除|取消|關閉|关闭|削除/i;
+      for (const root of document.querySelectorAll(previewRootSel)) {
+        for (const btn of root.querySelectorAll('button, [role="button"]')) {
+          const r = btn.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) continue;
+          const label = ((btn.getAttribute("aria-label") || "") + " " + (btn.innerText || "")).trim();
+          if (!label || removeKw.test(label)) {
+            btn.click();
+            acted = true;
+          }
+        }
+      }
+      for (const inp of document.querySelectorAll('input[type="file"]')) {
+        if (inp.files && inp.files.length > 0) {
+          try {
+            inp.value = "";
+            inp.dispatchEvent(new Event("change", { bubbles: true }));
+            acted = true;
+          } catch (_e) {}
+        }
+      }
+      return acted;
+    })()
+    """
+    with contextlib.suppress(CDPError):
+        return bool(cdp.eval_js(js))
+    return False
+
+
 def wait_for_composer(
     cdp: CDPSession,
     selectors: Dict[str, Any],
     timeout: float = 30.0,
     toolbar_wait: float = 4.0,
+    expected_url: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Wait for signed-in Gemini Web composer and initial toolbar controls to become ready."""
+    """Wait for signed-in Gemini Web composer, auto-recovering transient chrome-error pages."""
+    target_url = expected_url or GEMINI_APP_URL
     deadline = time.monotonic() + timeout
     last_state: Dict[str, Any] = {}
+    nav_retries = 0
+    max_nav_retries = 3
+    blank_since: Optional[float] = None
+
     while time.monotonic() < deadline:
         last_state = inspect_page_state(cdp, selectors)
         if last_state.get("signedOut"):
@@ -313,9 +467,41 @@ def wait_for_composer(
             )
         if last_state.get("hasComposer"):
             break
+
+        href = str(last_state.get("href") or "")
+        chrome_err = str(last_state.get("chromeError") or "")
+        remaining = deadline - time.monotonic()
+        if href.startswith("chrome-error://") or bool(chrome_err):
+            blank_since = None
+            if nav_retries < max_nav_retries and remaining > 0.2:
+                nav_retries += 1
+                time.sleep(min(1.2 * nav_retries, max(0.05, remaining * 0.25)))
+                cdp.call("Page.navigate", {"url": target_url})
+                time.sleep(0.5)
+                continue
+        elif href in ("", "about:blank"):
+            if blank_since is None:
+                blank_since = time.monotonic()
+            elif time.monotonic() - blank_since >= 2.0 and nav_retries < max_nav_retries and remaining > 0.2:
+                nav_retries += 1
+                cdp.call("Page.navigate", {"url": target_url})
+                time.sleep(0.5)
+                blank_since = None
+                continue
+        else:
+            blank_since = None
+
         time.sleep(0.5)
     else:
-        raise CDPError(f"Timed out waiting for Gemini composer at {last_state.get('href', GEMINI_APP_URL)}")
+        final_href = str(last_state.get("href") or target_url)
+        chrome_err = str(last_state.get("chromeError") or "")
+        if nav_retries > 0 or chrome_err:
+            detail = f" ({chrome_err})" if chrome_err else ""
+            raise CDPError(
+                f"Timed out waiting for Gemini composer at {final_href} after {nav_retries} reload "
+                f"retries{detail}. Check Chrome network/proxy access to {target_url}."
+            )
+        raise CDPError(f"Timed out waiting for Gemini composer at {final_href}")
 
     if not last_state.get("activeModel") and toolbar_wait > 0:
         tb_deadline = min(deadline, time.monotonic() + toolbar_wait)
@@ -331,6 +517,30 @@ def wait_for_composer(
             if cur.get("activeModel"):
                 break
     return last_state
+
+
+def recover_failed_upload_state(
+    cdp: CDPSession,
+    selectors: Dict[str, Any],
+    *,
+    expected_url: Optional[str] = None,
+) -> bool:
+    """Clear a stuck failed-upload state, reloading the bound thread URL if a ghost lock persists."""
+    clear_failed_uploads(cdp)
+    time.sleep(0.3)
+    state = inspect_page_state(cdp, selectors)
+    if not is_failed_upload_tooltip(str(state.get("sendButtonTooltip") or "")):
+        return True
+
+    href = str(state.get("href") or "")
+    target_url = expected_url or (href if extract_thread_id(href) else "")
+    if not target_url:
+        return False
+
+    cdp.call("Page.navigate", {"url": target_url})
+    time.sleep(0.8)
+    refreshed = wait_for_composer(cdp, selectors, timeout=25.0, expected_url=target_url)
+    return not is_failed_upload_tooltip(str(refreshed.get("sendButtonTooltip") or ""))
 
 
 def _probe_mode_toggle_js(keywords: List[str], *, click: bool) -> str:
@@ -810,13 +1020,138 @@ def import_github_repo_via_cdp(
     return False
 
 
+def _select_file_input_node_id(cdp: CDPSession, root_id: int, suffix: str) -> int:
+    """Select the file input node best matching suffix (excluding image/video-only inputs)."""
+    node_ids: List[int] = []
+    with contextlib.suppress(CDPError):
+        q_all = cdp.call("DOM.querySelectorAll", {"nodeId": root_id, "selector": 'input[type="file"]'})
+        raw_ids = q_all.get("nodeIds", [])
+        if isinstance(raw_ids, list):
+            node_ids = [int(nid) for nid in raw_ids if int(nid) > 0]
+
+    if len(node_ids) == 1:
+        return node_ids[0]
+    if len(node_ids) > 1:
+        norm_suffix = suffix.strip().lower()
+        fallback_nid = 0
+        for nid in node_ids:
+            attrs_list: List[str] = []
+            with contextlib.suppress(CDPError):
+                attr_res = cdp.call("DOM.getAttributes", {"nodeId": nid})
+                raw_attrs = attr_res.get("attributes", [])
+                if isinstance(raw_attrs, list):
+                    attrs_list = [str(a) for a in raw_attrs]
+            attrs: Dict[str, str] = {}
+            for idx in range(0, len(attrs_list) - 1, 2):
+                attrs[attrs_list[idx]] = attrs_list[idx + 1]
+            accept = attrs.get("accept", "").lower()
+            if norm_suffix and norm_suffix in accept:
+                return nid
+            tokens = [tok.strip() for tok in accept.split(",") if tok.strip()]
+            is_media_only = bool(tokens) and all(tok.startswith(("image/", "video/")) for tok in tokens)
+            if not is_media_only and not fallback_nid:
+                fallback_nid = nid
+        return fallback_nid or node_ids[0]
+
+    q = cdp.call("DOM.querySelector", {"nodeId": root_id, "selector": 'input[type="file"]'})
+    return int(q.get("nodeId", 0) or 0)
+
+
+def _wait_for_upload_completion(
+    cdp: CDPSession,
+    file_name: str,
+    timeout: float = 15.0,
+) -> bool:
+    """Poll attachment preview and upload tooltips until upload succeeds, fails, or times out."""
+    stem = Path(file_name).stem.lower()
+    fname = file_name.lower()
+    probe_js = f"""
+    (() => {{
+      /* orbitUploadProbe */
+      const kws = {json.dumps([k.lower() for k in FAILED_UPLOAD_KEYWORDS])};
+      const fname = {json.dumps(fname)};
+      const stem = {json.dumps(stem)};
+      const isVis = (el) => {{
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      }};
+      const area = document.querySelector("input-area-v2, .input-area-container, fieldset");
+      if (area) {{
+        for (const el of area.querySelectorAll("[aria-describedby]")) {{
+          const idAttr = el.getAttribute("aria-describedby") || "";
+          for (const tid of idAttr.split(/\\s+/)) {{
+            if (!tid) continue;
+            const tipNode = document.getElementById(tid);
+            const tip = tipNode ? (tipNode.textContent || "").trim() : "";
+            if (tip && kws.some(k => tip.toLowerCase().includes(k))) {{
+              return {{ status: "failed", tooltip: tip }};
+            }}
+          }}
+        }}
+        for (const spin of area.querySelectorAll('mat-progress-bar, mat-progress-spinner, mat-spinner, [role="progressbar"]')) {{
+          if (isVis(spin)) {{
+            return {{ status: "uploading", tooltip: "" }};
+          }}
+        }}
+      }}
+      const previews = Array.from(
+        document.querySelectorAll('.attachment-preview-wrapper, uploader-file-preview, file-preview, [data-test-id*="file-preview"]')
+      );
+      for (const prev of previews) {{
+        const txt = (prev.innerText || "").trim();
+        const low = txt.toLowerCase();
+        if (txt && kws.some(k => low.includes(k))) {{
+          return {{ status: "failed", tooltip: txt.slice(0, 160) }};
+        }}
+        if (fname && low.includes(fname)) {{
+          return {{ status: "attached", tooltip: "" }};
+        }}
+        if (stem && stem.length >= 4 && low.includes(stem)) {{
+          return {{ status: "attached", tooltip: "" }};
+        }}
+        const hasChip = Array.from(prev.querySelectorAll('uploader-file-preview, file-preview, [data-test-id*="file-preview"], mat-chip')).some(isVis);
+        if (hasChip) {{
+          return {{ status: "attached", tooltip: "" }};
+        }}
+      }}
+      return {{ status: "unknown", tooltip: "" }};
+    }})()
+    """
+    deadline = time.monotonic() + timeout
+    unknown_since: Optional[float] = None
+    while time.monotonic() < deadline:
+        res = cdp.eval_js(probe_js)
+        if not isinstance(res, dict):
+            time.sleep(0.5)
+            return True
+        status = str(res.get("status") or "unknown")
+        if status == "attached":
+            return True
+        if status == "failed":
+            clear_failed_uploads(cdp)
+            return False
+        if status == "uploading":
+            unknown_since = None
+        else:
+            if unknown_since is None:
+                unknown_since = time.monotonic()
+            elif time.monotonic() - unknown_since >= 2.0:
+                return True
+        time.sleep(0.3)
+
+    clear_failed_uploads(cdp)
+    return False
+
+
 def upload_attachment_via_cdp(
     cdp: CDPSession,
     selectors: Dict[str, Any],
     file_path: Path,
+    timeout: float = 15.0,
 ) -> bool:
-    """Attach a local file via Shadow-DOM query or Page.setInterceptFileChooserDialog."""
+    """Attach a local file via Shadow-DOM query or Page.setInterceptFileChooserDialog and verify completion."""
     resolved_file = str(file_path.resolve())
+    suffix = file_path.suffix
     cdp.call("DOM.enable")
     try:
         doc = cdp.call("DOM.getDocument", {"depth": -1, "pierce": True})
@@ -826,12 +1161,10 @@ def upload_attachment_via_cdp(
     if not root_id:
         return False
 
-    q = cdp.call("DOM.querySelector", {"nodeId": root_id, "selector": 'input[type="file"]'})
-    node_id = q.get("nodeId", 0)
+    node_id = _select_file_input_node_id(cdp, int(root_id), suffix)
     if node_id:
         cdp.call("DOM.setFileInputFiles", {"nodeId": node_id, "files": [resolved_file]})
-        time.sleep(1.0)
-        return True
+        return _wait_for_upload_completion(cdp, file_path.name, timeout=timeout)
 
     intercepted = False
     try:
@@ -882,8 +1215,7 @@ def upload_attachment_via_cdp(
                     "DOM.setFileInputFiles",
                     {"backendNodeId": ev["backendNodeId"], "files": [resolved_file]},
                 )
-                time.sleep(1.0)
-                return True
+                return _wait_for_upload_completion(cdp, file_path.name, timeout=timeout)
 
         try:
             doc = cdp.call("DOM.getDocument", {"depth": -1, "pierce": True})
@@ -891,17 +1223,41 @@ def upload_attachment_via_cdp(
             doc = cdp.call("DOM.getDocument", {"depth": 1})
         root_id = doc.get("root", {}).get("nodeId", 0)
         if root_id:
-            q = cdp.call("DOM.querySelector", {"nodeId": root_id, "selector": 'input[type="file"]'})
-            node_id = q.get("nodeId", 0)
+            node_id = _select_file_input_node_id(cdp, int(root_id), suffix)
             if node_id:
                 cdp.call("DOM.setFileInputFiles", {"nodeId": node_id, "files": [resolved_file]})
-                time.sleep(1.0)
-                return True
+                return _wait_for_upload_completion(cdp, file_path.name, timeout=timeout)
         return False
     finally:
         if intercepted:
             with contextlib.suppress(CDPError):
                 cdp.call("Page.setInterceptFileChooserDialog", {"enabled": False})
+
+
+def _dispatch_composer_input_event(cdp: CDPSession, selectors: Dict[str, Any]) -> None:
+    """Dispatch a synthetic input event on the active Gemini composer so Angular updates controls."""
+    js = f"""
+    (() => {{
+      const sels = {json.dumps(selectors["composer"])};
+      for (const sel of sels) {{
+        for (const el of document.querySelectorAll(sel)) {{
+          const rect = el.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0) {{
+            el.focus();
+            try {{
+              el.dispatchEvent(new InputEvent("input", {{ bubbles: true, inputType: "insertText" }}));
+            }} catch (_e) {{
+              el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+            }}
+            return true;
+          }}
+        }}
+      }}
+      return false;
+    }})()
+    """
+    with contextlib.suppress(CDPError):
+        cdp.eval_js(js)
 
 
 def submit_prompt(
@@ -910,8 +1266,16 @@ def submit_prompt(
     prompt_text: str,
     *,
     preserve_existing: bool = False,
+    send_wait: float = 6.0,
+    verify_wait: float = 5.0,
 ) -> None:
-    """Focus composer, inject prompt text (optionally preserving attached blots), and submit."""
+    """Focus composer, inject prompt text, click Send with readiness polling, and verify submission."""
+    baseline = inspect_page_state(cdp, selectors)
+    base_resp_count = int(baseline.get("responseCount", 0))
+    base_last_resp = str(baseline.get("lastResponse") or "").strip()
+    base_uq_count = int(baseline.get("userQueryCount", 0))
+    base_last_uq = str(baseline.get("lastUserQuery") or "").strip()
+
     focus_js = f"""
     (() => {{
       const sels = {json.dumps(selectors["composer"])};
@@ -958,6 +1322,11 @@ def submit_prompt(
             el.focus();
             const ok = document.execCommand && document.execCommand("insertText", false, text);
             if (!ok) return false;
+            try {{
+              el.dispatchEvent(new InputEvent("input", {{ bubbles: true, inputType: "insertText" }}));
+            }} catch (_e) {{
+              el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+            }}
             const actualLen = (el.innerText || "").trim().length;
             return actualLen >= expectedMin;
           }}
@@ -1026,25 +1395,83 @@ def submit_prompt(
                             "windowsVirtualKeyCode": 13,
                         },
                     )
-    time.sleep(0.4)
+        _dispatch_composer_input_event(cdp, selectors)
 
     click_send_js = f"""
     (() => {{
       const sels = {json.dumps(selectors["send_button"])};
+      const resolveTip = (el) => {{
+        if (!el) return "";
+        const idAttr = el.getAttribute("aria-describedby") || "";
+        if (!idAttr) return "";
+        const parts = [];
+        for (const tid of idAttr.split(/\\s+/)) {{
+          if (!tid) continue;
+          const n = document.getElementById(tid);
+          const t = n ? (n.textContent || "").trim() : "";
+          if (t) parts.push(t);
+        }}
+        return parts.join(" ").trim();
+      }};
       for (const sel of sels) {{
         for (const btn of document.querySelectorAll(sel)) {{
           const rect = btn.getBoundingClientRect();
-          const disabled = btn.disabled || btn.getAttribute("aria-disabled") === "true";
-          if (rect.width > 0 && rect.height > 0 && !disabled) {{
+          if (rect.width <= 0 || rect.height <= 0) continue;
+          const host = btn.closest('gem-icon-button, [data-test-id="send-button-container"]');
+          const container = btn.closest('[data-test-id="send-button-container"]');
+          const disabled = Boolean(
+            btn.disabled ||
+            btn.getAttribute("aria-disabled") === "true" ||
+            (host && (host.getAttribute("aria-disabled") === "true" || host.classList.contains("disabled"))) ||
+            (container && (container.getAttribute("aria-disabled") === "true" || container.classList.contains("disabled")))
+          );
+          if (!disabled) {{
             btn.click();
-            return true;
+            return {{ status: "clicked", tooltip: "" }};
           }}
+          const tip = resolveTip(btn) || resolveTip(host) || resolveTip(container);
+          return {{ status: "disabled", tooltip: tip }};
         }}
       }}
-      return false;
+      return {{ status: "missing", tooltip: "" }};
     }})()
     """
-    if not cdp.eval_js(click_send_js):
+
+    send_start = time.monotonic()
+    send_deadline = send_start + send_wait
+    clicked = False
+    btn_status = "missing"
+    btn_tooltip = ""
+    retriggered_input = False
+    while True:
+        raw_res = cdp.eval_js(click_send_js)
+        if raw_res is True or (isinstance(raw_res, dict) and raw_res.get("status") == "clicked"):
+            clicked = True
+            break
+        if isinstance(raw_res, dict):
+            btn_status = str(raw_res.get("status") or "missing")
+            btn_tooltip = str(raw_res.get("tooltip") or "")
+        else:
+            btn_status = "missing"
+            btn_tooltip = ""
+
+        if btn_status == "disabled" and is_failed_upload_tooltip(btn_tooltip):
+            raise CDPError(
+                f"Gemini send button is disabled ({btn_tooltip}) at {baseline.get('href', GEMINI_APP_URL)}."
+            )
+        if btn_status == "missing" and not retriggered_input and (time.monotonic() - send_start) >= 1.5:
+            retriggered_input = True
+            _dispatch_composer_input_event(cdp, selectors)
+        if time.monotonic() >= send_deadline:
+            break
+        time.sleep(0.25)
+
+    if not clicked:
+        if btn_status == "disabled":
+            detail = f" ({btn_tooltip})" if btn_tooltip else ""
+            raise CDPError(
+                f"Gemini send button remained disabled{detail} at {baseline.get('href', GEMINI_APP_URL)}."
+            )
         cdp.call(
             "Input.dispatchKeyEvent",
             {"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13},
@@ -1053,6 +1480,58 @@ def submit_prompt(
             "Input.dispatchKeyEvent",
             {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13},
         )
+
+    injected_len = len(prompt_text.strip())
+    verify_start = time.monotonic()
+    verify_deadline = verify_start + verify_wait
+    retried_click = False
+    last_state: Dict[str, Any] = baseline
+    while True:
+        cur = inspect_page_state(cdp, selectors)
+        last_state = cur
+        latest_resp = str(cur.get("lastResponse") or "").strip()
+        latest_uq = str(cur.get("lastUserQuery") or "").strip()
+        composer_cleared = (
+            "composerLength" in cur
+            and injected_len >= 10
+            and int(cur.get("composerLength", injected_len)) <= max(5, injected_len // 4)
+        )
+        confirmed = (
+            int(cur.get("responseCount", 0)) > base_resp_count
+            or (bool(latest_resp) and latest_resp != base_last_resp)
+            or bool(cur.get("isGenerating"))
+            or int(cur.get("userQueryCount", 0)) > base_uq_count
+            or (bool(latest_uq) and latest_uq != base_last_uq)
+            or composer_cleared
+        )
+        if confirmed:
+            return
+
+        cur_btn_state = str(cur.get("sendButtonState") or "")
+        cur_tip = str(cur.get("sendButtonTooltip") or "")
+        if cur_btn_state == "disabled" and is_failed_upload_tooltip(cur_tip):
+            break
+
+        if not retried_click and (time.monotonic() - verify_start) >= 2.0 and cur_btn_state == "ready":
+            retried_click = True
+            with contextlib.suppress(CDPError):
+                cdp.eval_js(click_send_js)
+
+        if time.monotonic() >= verify_deadline:
+            break
+        time.sleep(0.25)
+
+    cur_href = str(last_state.get("href") or baseline.get("href") or GEMINI_APP_URL)
+    cur_tip = str(last_state.get("sendButtonTooltip") or "")
+    cur_err = str(last_state.get("errorBanner") or "")
+    tip_detail = f", tooltip={cur_tip!r}" if cur_tip else ""
+    err_detail = f", banner={cur_err!r}" if cur_err else ""
+    raise CDPError(
+        f"Prompt submission could not be verified at {cur_href} "
+        f"(composer_chars={last_state.get('composerLength', '?')}, "
+        f"send_button={last_state.get('sendButtonState', '?')}{tip_detail}{err_detail}). "
+        "Check Reviewer Chrome tab."
+    )
 
 
 def poll_for_response(

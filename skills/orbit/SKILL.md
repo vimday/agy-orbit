@@ -23,7 +23,7 @@ python3 "$ORBIT_PY" --cwd "$PWD" config set --mode task --model Neon --thinking 
 python3 "$ORBIT_PY" --cwd "$PWD" --dry-run -m "Review state transitions and edge cases."
 
 # 4. Send local diff/bundle to the bound Gemini Web thread (override mode/model/thinking anytime)
-python3 "$ORBIT_PY" --cwd "$PWD" --mode task --model Neon --thinking auto -m <<'EOF'
+python3 "$ORBIT_PY" --cwd "$PWD" --mode task --model Neon --thinking auto <<'EOF'
 Please audit the attached changes for logic bugs, race conditions, and missing test coverage.
 EOF
 
