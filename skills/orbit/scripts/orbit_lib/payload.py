@@ -2,11 +2,30 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import List, Optional, Tuple
 
+from .constants import PROMPT_PRESETS, TASK_SANDBOX_HYGIENE_RULE
 from .git_context import GitSnapshot
 from .security import scan_outbound_payload
+
+VERDICT_LINE_RE = re.compile(
+    r"(?i)^\s*(?:[-*]\s*)?(?:\*\*)?verdict(?:\*\*)?\s*[:：]\s*`?([A-Z][A-Z0-9_-]{2,40})`?",
+)
+
+
+def extract_verdict(reply_text: str) -> str:
+    """Extract a machine-readable VERDICT token from the header or tail of a Gemini reply."""
+    lines = [ln.strip() for ln in reply_text.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    sample = lines[:12] + lines[-6:]
+    for line in sample:
+        m = VERDICT_LINE_RE.match(line)
+        if m:
+            return m.group(1).upper()
+    return ""
 
 
 def build_payload(
@@ -18,6 +37,8 @@ def build_payload(
     mention_github: bool,
     log_dir: Path,
     redact: bool,
+    preset: str = "none",
+    mode: str = "task",
 ) -> Tuple[str, Optional[Path], List[str], str]:
     """Construct (outgoing_prompt, optional_bundle_path, security_findings, clean_diff)."""
     diff_patch = str(git_snap["diff_patch"] or "")
@@ -61,8 +82,26 @@ def build_payload(
         f"- **Commit**: `{git_snap['commit']}`",
         f"- **Round**: `{round_num}`",
     ]
+    diff_range = str(git_snap.get("diff_range") or "")
+    if diff_range:
+        meta_lines.insert(3, f"- **Diff Range**: `{diff_range}`")
     if effective_mode != "none" and (git_snap["is_git"] or clean_diff):
         parts.append("\n".join(meta_lines))
+
+    clean_preset = preset.strip().lower()
+    if clean_preset in PROMPT_PRESETS:
+        proto_lines = [
+            f'<orbit_protocol preset="{clean_preset}">',
+            PROMPT_PRESETS[clean_preset],
+        ]
+        if git_snap["is_git"]:
+            proto_lines.append(f"EXPECTED_COMMIT: {git_snap['commit']}")
+            if diff_range:
+                proto_lines.append(f"DIFF_RANGE: {diff_range}")
+        if mode.strip().lower() == "task":
+            proto_lines.append(TASK_SANDBOX_HYGIENE_RULE)
+        proto_lines.append("</orbit_protocol>")
+        parts.append("\n".join(proto_lines))
 
     bundle_path: Optional[Path] = None
     if effective_mode == "upload":

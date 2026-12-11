@@ -15,15 +15,93 @@ THREAD_URL_RE: Pattern[str] = re.compile(r"^https://gemini\.google\.com/app/([a-
 
 VALID_MODES: Tuple[str, ...] = ("task", "chat")
 VALID_CONTEXTS: Tuple[str, ...] = ("auto", "diff", "upload", "github", "none")
+VALID_PRESETS: Tuple[str, ...] = ("none", "audit", "recheck", "premortem", "research")
+SESSION_HEALTH_ROUND_WARN = 12
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "mode": "task",
     "model": "Neon",
     "thinking": "auto",
     "context": "auto",
+    "preset": "none",
     "timeout": 900.0,
     "port": DEFAULT_CDP_PORT,
     "expect_model": "",
+}
+
+STOP_BUTTON_KEYWORDS: Tuple[str, ...] = (
+    "stop",
+    "停止",
+    "中止",
+    "回答を停止",
+)
+
+INLINE_APPROVAL_PHRASES: Tuple[str, ...] = (
+    "this action has been flagged as potentially unsafe",
+    "flagged as potentially unsafe",
+    "are you sure you want to continue",
+    "您确定要继续执行此操作吗",
+    "您確定要繼續執行此操作嗎",
+    "この操作を続行してもよろしいですか",
+)
+
+TASK_SANDBOX_HYGIENE_RULE = (
+    "Sandbox hygiene: use read-only shell commands only; never run rm/rm -rf/mv or destructive writes "
+    "(which trigger browser confirmation popups). Extract/inspect inside a unique new directory "
+    "(e.g. `mkdir -p review_<short_sha>`) and inspect only changed files/diff ranges."
+)
+
+PROMPT_PRESETS: Dict[str, str] = {
+    "audit": (
+        "Protocol [Adversarial Diff Audit]:\n"
+        "1. Zero-Trust Snapshot Check: verify you are reading the exact EXPECTED_COMMIT / DIFF_RANGE below. "
+        "If the repository snapshot or diff does not contain the target commit, stop immediately and return "
+        "`VERDICT: BLOCKED_STALE_SNAPSHOT`; never approve from author summaries alone.\n"
+        "2. Falsification-First: before considering APPROVE, construct at least 2 concrete failure scenarios "
+        "(edge cases, race conditions, fail-open paths, or invariant violations) and trace exact `file:line` paths "
+        "to prove each is blocked or broken.\n"
+        "3. Severity Rubric: P0=data/fund loss, security, crash, or broken invariant; P1=correctness/concurrency "
+        "bug or regression; P2=non-blocking cleanup/observability. Cite exact `file:line`, failure mechanism, "
+        "and minimal fix for every finding.\n"
+        "4. Required 3-line header:\n"
+        "VERDICT: APPROVE | REQUEST_CHANGES | BLOCKED_STALE_SNAPSHOT | NEEDS_HUMAN_DECISION\n"
+        "VERIFIED_COMMIT: <short_sha_actually_read>\n"
+        "SEVERITY_COUNTS: P0=<n> P1=<n> P2=<n>"
+    ),
+    "recheck": (
+        "Protocol [Fast Convergence Re-Check]:\n"
+        "1. Zero-Trust Snapshot Check: confirm you actually read EXPECTED_COMMIT / DIFF_RANGE; otherwise return "
+        "`VERDICT: BLOCKED_STALE_SNAPSHOT`.\n"
+        "2. Convergence Rule: verify ONLY whether prior findings are closed and whether the new patch introduces "
+        "direct regressions or P0/P1 blockers. Do NOT expand scope with unrelated P2 nitpicks.\n"
+        "3. Keep reply concise (<= 300 words) and start with:\n"
+        "VERDICT: APPROVE | REQUEST_CHANGES | BLOCKED_STALE_SNAPSHOT | NEEDS_HUMAN_DECISION\n"
+        "VERIFIED_COMMIT: <short_sha_actually_read>\n"
+        "SEVERITY_COUNTS: P0=<n> P1=<n> P2=<n>"
+    ),
+    "premortem": (
+        "Protocol [Architecture Premortem]:\n"
+        "1. Assume this design shipped and failed painfully in production 6 months later. Derive the Top-3 "
+        "most plausible failure mechanisms with concrete trigger conditions.\n"
+        "2. Compare at least 2 Pareto-distinct alternatives (complexity vs. blast radius vs. reversibility).\n"
+        "3. Flag explicit human decision gates where assumptions cannot be verified offline.\n"
+        "4. Start with:\n"
+        "VERDICT: APPROVE | REQUEST_CHANGES | NEEDS_HUMAN_DECISION\n"
+        "VERIFIED_COMMIT: <short_sha_or_plan>\n"
+        "SEVERITY_COUNTS: P0=<n> P1=<n> P2=<n>"
+    ),
+    "research": (
+        "Protocol [Adversarial Experiment & Research Audit]:\n"
+        "1. Zero-Trust Data/Code Check: verify exact commit/code paths read; return "
+        "`VERDICT: BLOCKED_STALE_SNAPSHOT` if target changes are not visible.\n"
+        "2. Hunt specifically for causal/look-ahead leakage, train/validation/holdout contamination, "
+        "multiple-testing inflation, survivorship/selection bias, and alternative explanations.\n"
+        "3. Distinguish blocking methodological flaws (P0/P1) from optional sensitivity checks (P2).\n"
+        "4. Start with:\n"
+        "VERDICT: APPROVE | REQUEST_CHANGES | BLOCKED_STALE_SNAPSHOT | NEEDS_HUMAN_DECISION\n"
+        "VERIFIED_COMMIT: <short_sha_actually_read>\n"
+        "SEVERITY_COUNTS: P0=<n> P1=<n> P2=<n>"
+    ),
 }
 
 THINKING_LEVEL_ALIASES: Dict[str, List[str]] = {

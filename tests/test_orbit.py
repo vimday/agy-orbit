@@ -91,6 +91,12 @@ class MockCDPServer:
         self.page_hint: str = ""
         self.file_input_nodes: Optional[List[Dict[str, Any]]] = None
         self.inspected_tab_ids: List[str] = []
+        self.focus_emulation_calls: List[bool] = []
+        self.bring_to_front_count: int = 0
+        self.mouse_click_count: int = 0
+        self.mouse_click_submits: bool = False
+        self.drop_ws_once: bool = False
+        self._ws_state_eval_count: int = 0
 
         self._ws_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._ws_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -314,8 +320,37 @@ class MockCDPServer:
                     if params.get("type") == "keyDown" and params.get("modifiers") == 8:
                         cur_buf.append("\n")
                     self._ws_send(conn, json.dumps({"id": req_id, "result": {}}))
+                elif method == "Emulation.setFocusEmulationEnabled":
+                    self.focus_emulation_calls.append(bool(params.get("enabled")))
+                    self._ws_send(conn, json.dumps({"id": req_id, "result": {}}))
+                elif method == "Page.bringToFront":
+                    self.bring_to_front_count += 1
+                    self._ws_send(conn, json.dumps({"id": req_id, "result": {}}))
+                elif method == "Input.dispatchMouseEvent":
+                    if params.get("type") == "mouseReleased":
+                        self.mouse_click_count += 1
+                        if self.mouse_click_submits:
+                            self.submitted_chunks.append("".join(cur_buf))
+                            cur_buf.clear()
+                            if not orbit.extract_thread_id(tab["url"]):
+                                tab["url"] = (
+                                    f"https://gemini.google.com/app/threadid_{tab['id'].replace('-', '')}"
+                                )
+                            reply = self.reply_queue.pop(0) if self.reply_queue else self.default_reply
+                            tab["_responses"].append(reply)
+                    self._ws_send(conn, json.dumps({"id": req_id, "result": {}}))
                 elif method == "Runtime.evaluate":
                     expr = params.get("expression", "")
+                    if (
+                        self.drop_ws_once
+                        and len(self.submitted_chunks) >= 2
+                        and "hasComposer" in expr
+                        and "responseCount" in expr
+                    ):
+                        self._ws_state_eval_count += 1
+                        if self._ws_state_eval_count >= 2:
+                            self.drop_ws_once = False
+                            break
                     val = self._eval_js(tab, expr, cur_buf)
                     self._ws_send(conn, json.dumps({"id": req_id, "result": {"result": {"value": val}}}))
                     if (
@@ -348,8 +383,10 @@ class MockCDPServer:
     def _eval_js(self, tab: Dict[str, Any], expr: str, cur_buf: List[str]) -> Any:
         if expr.strip() == "location.href":
             return tab["url"]
-        if "document.execCommand" in expr:
+        if 'document.execCommand("insertText"' in expr:
             return False
+        if "r.left + r.width / 2" in expr:
+            return {"x": 120.0, "y": 240.0} if self.mouse_click_submits else None
         if "composerProbes" in expr:
             self.inspected_tab_ids.append(str(tab.get("id", "")))
             return {
@@ -390,7 +427,12 @@ class MockCDPServer:
                     "chromeError": self.chrome_error_text,
                     "pageHint": self.page_hint,
                 }
-            btn_state = "disabled" if self.send_button_disabled else "ready"
+            btn_state = str(
+                tab.get(
+                    "_send_button_state",
+                    "disabled" if self.send_button_disabled else "ready",
+                )
+            )
             if self.send_ready_after > 0 and self._send_polls < self.send_ready_after:
                 btn_state = "missing"
             return {
@@ -401,6 +443,10 @@ class MockCDPServer:
                 "isGenerating": bool(tab.get("_is_generating", False)),
                 "hasStopButton": bool(tab.get("_has_stop_button", tab.get("_is_generating", False))),
                 "hasProgress": False,
+                "lastResponseHasActions": bool(tab.get("_last_response_has_actions", False)),
+                "lastResponseHasSpinner": bool(tab.get("_last_response_has_spinner", False)),
+                "lastResponseThinkingDone": bool(tab.get("_last_response_thinking_done", False)),
+                "documentVisibility": str(tab.get("_document_visibility", "visible")),
                 "responseCount": len(resps),
                 "lastResponse": resps[-1] if resps else "",
                 "userQueryCount": len(resps),
@@ -558,6 +604,7 @@ class OrbitTests(unittest.TestCase):
                 "ORBIT_MODEL",
                 "ORBIT_THINKING",
                 "ORBIT_CONTEXT",
+                "ORBIT_PRESET",
                 "ORBIT_TIMEOUT",
                 "ORBIT_EXPECT_MODEL",
                 "ORBIT_CDP_PORT",
@@ -572,6 +619,7 @@ class OrbitTests(unittest.TestCase):
             "ORBIT_MODEL",
             "ORBIT_THINKING",
             "ORBIT_CONTEXT",
+            "ORBIT_PRESET",
             "ORBIT_TIMEOUT",
             "ORBIT_EXPECT_MODEL",
             "ORBIT_CDP_PORT",
@@ -1299,6 +1347,11 @@ class OrbitTests(unittest.TestCase):
             "matchesApprovalKw",
             "inDialog",
             "inViewport",
+            "katex-display",
+            "application/x-tex",
+            "inlineApprovalPhrases",
+            "lastResponseHasActions",
+            "isStopControl",
         ):
             self.assertIn(marker, js_code)
 
@@ -1806,10 +1859,268 @@ assert(!matchesExactApprovalKw("Allow once", "Allow"), "Allow once must not matc
             t.join(timeout=2.0)
             srv.close()
 
+    def test_stuck_stop_button_completes_via_action_bar_and_blocks_double_submit(self) -> None:
+        ws = Path(self.tmpdir.name) / "stuck-stop-ws"
+        ws.mkdir()
+        self.server.reply_queue.append("Initial round 1 reply.")
+        rc1 = orbit.main([*self._base_args("conv:stuck-stop"), "--cwd", str(ws), "-m", "Round 1"])
+        self.assertEqual(rc1, orbit.EXIT_OK)
+
+        rec = orbit.LockedJsonStore(self.data_dir / "sessions.json").get("conv:stuck-stop")
+        assert rec is not None
+        tab_id = str(rec["tab_id"])
+        tab = self.server.tabs[tab_id]
+        tab["_responses"].append("Round 2 complete reply.\n\nVERDICT: APPROVE")
+        tab["_is_generating"] = True
+        tab["_has_stop_button"] = True
+        tab["_last_response_has_actions"] = True
+        tab["_last_response_has_spinner"] = False
+
+        ws_url = str(tab["webSocketDebuggerUrl"])
+        with orbit.CDPSession(ws_url, timeout=5.0) as cdp:
+            reply, _, approval, err = orbit_browser.poll_for_response(
+                cdp,
+                orbit.load_selectors(),
+                baseline_count=1,
+                baseline_last_text="Initial round 1 reply.",
+                mode="task",
+                timeout_sec=5.0,
+                poll_interval=0.01,
+            )
+        self.assertIn("Round 2 complete reply.", reply)
+        self.assertIsNone(approval)
+        self.assertIsNone(err)
+
+        tab["_last_response_has_actions"] = False
+        tab["_send_button_state"] = "stop"
+        with orbit.CDPSession(ws_url, timeout=5.0) as cdp, self.assertRaises(orbit.CDPError) as ctx:
+            orbit_browser.submit_prompt(cdp, orbit.load_selectors(), "Should not abort active turn")
+        self.assertIn("Stop state", str(ctx.exception))
+
+    def test_duplicate_thread_tabs_prefers_hydrated_and_doctor_warns(self) -> None:
+        ws = Path(self.tmpdir.name) / "dup-tab-ws"
+        ws.mkdir()
+        thread_url = "https://gemini.google.com/app/dupthread12345"
+        self.server.tabs["tab-zombie"] = {
+            "id": "tab-zombie",
+            "type": "page",
+            "url": thread_url,
+            "title": "Google Gemini",
+            "webSocketDebuggerUrl": f"ws://127.0.0.1:{self.server.ws_port}/devtools/page/tab-zombie",
+            "_responses": [],
+        }
+        self.server.tabs["tab-hydrated"] = {
+            "id": "tab-hydrated",
+            "type": "page",
+            "url": thread_url,
+            "title": "Orbit Engineering Audit - Google Gemini",
+            "webSocketDebuggerUrl": f"ws://127.0.0.1:{self.server.ws_port}/devtools/page/tab-hydrated",
+            "_responses": ["Hydrated response."],
+        }
+        orbit.LockedJsonStore(self.data_dir / "sessions.json").upsert(
+            "conv:dup-tabs",
+            {
+                "mode": "task",
+                "tab_id": "tab-hydrated",
+                "thread_url": thread_url,
+                "round": 3,
+                "last_state": "OK",
+            },
+        )
+        chosen, is_new, _ = orbit.open_or_reuse_tab(
+            self.server.http_port,
+            {"tab_id": "tab-other", "thread_url": thread_url},
+        )
+        self.assertFalse(is_new)
+        self.assertEqual(chosen["id"], "tab-hydrated")
+
+        doc_out = io.StringIO()
+        doc_err = io.StringIO()
+        with contextlib.redirect_stdout(doc_out), contextlib.redirect_stderr(doc_err):
+            rc = orbit.main([*self._base_args("conv:dup-tabs"), "--cwd", str(ws), "--doctor"])
+        self.assertEqual(rc, orbit.EXIT_OK)
+        self.assertIn("responses=1", doc_out.getvalue())
+        self.assertIn("[TAB_WARNING]: Found 2 open Chrome tabs", doc_err.getvalue())
+
+    def test_poll_auto_reconnects_after_transient_websocket_drop(self) -> None:
+        ws = Path(self.tmpdir.name) / "ws-reconn-ws"
+        ws.mkdir()
+        self.server.reply_queue.append("Initial bound turn.")
+        rc1 = orbit.main([*self._base_args("conv:reconn"), "--cwd", str(ws), "-m", "Init"])
+        self.assertEqual(rc1, orbit.EXIT_OK)
+
+        self.server.reply_queue.append("Survived WS drop cleanly.")
+        self.server.drop_ws_once = True
+        self.server._ws_state_eval_count = 0
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc2 = orbit.main([*self._base_args("conv:reconn"), "--cwd", str(ws), "-m", "Round 2"])
+        self.assertEqual(rc2, orbit.EXIT_OK)
+        self.assertIn("Survived WS drop cleanly.", out.getvalue())
+
+    def test_background_retry_brings_to_front_and_uses_cdp_mouse_click(self) -> None:
+        ws = Path(self.tmpdir.name) / "bg-click-ws"
+        ws.mkdir()
+        self.server.reply_queue.append("Submitted via CDP mouse retry.")
+        self.server.send_clicks_ignored = True
+        self.server.mouse_click_submits = True
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = orbit.main([*self._base_args("conv:bg-retry"), "--cwd", str(ws), "-m", "Background prompt"])
+        self.assertEqual(rc, orbit.EXIT_OK)
+        self.assertIn("Submitted via CDP mouse retry.", out.getvalue())
+        self.assertTrue(self.server.focus_emulation_calls)
+        self.assertGreaterEqual(self.server.bring_to_front_count, 1)
+        self.assertGreaterEqual(self.server.mouse_click_count, 1)
+
+    def test_base_delta_diff_and_github_import_committed_fallback(self) -> None:
+        repo = Path(self.tmpdir.name) / "delta-repo"
+        repo.mkdir()
+        subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True
+        )
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "remote", "add", "origin", "https://github.com/vimday/agy-orbit.git"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        )
+        (repo / "alpha.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "alpha.py"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "c1"], cwd=repo, check=True, capture_output=True)
+        c1_sha = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+        orbit.LockedJsonStore(self.data_dir / "sessions.json").upsert(
+            "conv:delta",
+            {
+                "mode": "task",
+                "last_commit": c1_sha,
+                "round": 1,
+                "last_state": "OK",
+            },
+        )
+        (repo / "alpha.py").write_text("x = 2\n", encoding="utf-8")
+        subprocess.run(["git", "add", "alpha.py"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "c2"], cwd=repo, check=True, capture_output=True)
+        (repo / "beta.py").write_text("y = 3\n", encoding="utf-8")
+        subprocess.run(["git", "add", "beta.py"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "c3"], cwd=repo, check=True, capture_output=True)
+
+        dry_out = io.StringIO()
+        with contextlib.redirect_stdout(dry_out):
+            rc_dry = orbit.main(
+                [
+                    *self._base_args("conv:delta"),
+                    "--cwd",
+                    str(repo),
+                    "--base",
+                    "auto",
+                    "--dry-run",
+                    "-m",
+                    "Check multi-commit delta",
+                ]
+            )
+        self.assertEqual(rc_dry, orbit.EXIT_OK)
+        dry_txt = dry_out.getvalue()
+        self.assertIn("**Diff Range**:", dry_txt)
+        self.assertIn("alpha.py", dry_txt)
+        self.assertIn("beta.py", dry_txt)
+
+        self.server.github_import_enabled = False
+        self.server.reply_queue.append(
+            "VERDICT: APPROVE\nVERIFIED_COMMIT: c3\nSEVERITY_COUNTS: P0=0 P1=0 P2=0"
+        )
+        fb_out = io.StringIO()
+        fb_err = io.StringIO()
+        with contextlib.redirect_stdout(fb_out), contextlib.redirect_stderr(fb_err):
+            rc_fb = orbit.main(
+                [
+                    *self._base_args("conv:delta"),
+                    "--cwd",
+                    str(repo),
+                    "--context",
+                    "github",
+                    "-m",
+                    "Audit pushed commits",
+                ]
+            )
+        self.assertEqual(rc_fb, orbit.EXIT_OK)
+        self.assertIn("[GITHUB_IMPORT_FALLBACK]: Attached committed diff", fb_err.getvalue())
+        self.assertIn("Committed Diff Fallback", self.server.submitted_chunks[-1])
+        self.assertIn("beta.py", self.server.submitted_chunks[-1])
+
+    def test_presets_case_insensitive_flags_verdict_parsing_and_session_health(self) -> None:
+        ws = Path(self.tmpdir.name) / "preset-ws"
+        ws.mkdir()
+        dry_out = io.StringIO()
+        with contextlib.redirect_stdout(dry_out):
+            rc_dry = orbit.main(
+                [
+                    *self._base_args("conv:preset"),
+                    "--cwd",
+                    str(ws),
+                    "--mode",
+                    "Task",
+                    "--context",
+                    "None",
+                    "--preset",
+                    "Audit",
+                    "--dry-run",
+                    "-m",
+                    "Audit invariants",
+                ]
+            )
+        self.assertEqual(rc_dry, orbit.EXIT_OK)
+        dry_txt = dry_out.getvalue()
+        self.assertIn('<orbit_protocol preset="audit">', dry_txt)
+        self.assertIn("BLOCKED_STALE_SNAPSHOT", dry_txt)
+        self.assertIn("Sandbox hygiene:", dry_txt)
+
+        orbit.LockedJsonStore(self.data_dir / "sessions.json").upsert(
+            "conv:preset",
+            {
+                "mode": "task",
+                "round": 11,
+                "last_state": "OK",
+            },
+        )
+        self.server.reply_queue.append(
+            "VERDICT: APPROVE\nVERIFIED_COMMIT: abc1234\nSEVERITY_COUNTS: P0=0 P1=0 P2=0\nAll clean."
+        )
+        run_out = io.StringIO()
+        run_err = io.StringIO()
+        with contextlib.redirect_stdout(run_out), contextlib.redirect_stderr(run_err):
+            rc_run = orbit.main(
+                [
+                    *self._base_args("conv:preset"),
+                    "--cwd",
+                    str(ws),
+                    "--mode",
+                    "Task",
+                    "--context",
+                    "None",
+                    "--preset",
+                    "Recheck",
+                    "-m",
+                    "Recheck round 12",
+                ]
+            )
+        self.assertEqual(rc_run, orbit.EXIT_OK)
+        self.assertIn("verdict=APPROVE", run_out.getvalue())
+        self.assertIn("[SESSION_HEALTH]: Bound thread is at round 12", run_err.getvalue())
+        saved = orbit.LockedJsonStore(self.data_dir / "sessions.json").get("conv:preset")
+        assert saved is not None
+        self.assertEqual(saved.get("last_verdict"), "APPROVE")
+        self.assertEqual(saved.get("workspace_root"), str(ws.resolve()))
+
     def test_plugin_manifest_and_skill_md_strict_compliance(self) -> None:
         manifest = json.loads(PLUGIN_JSON.read_text(encoding="utf-8"))
         self.assertEqual(manifest["name"], "orbit")
-        self.assertEqual(manifest["version"], "2.3.0")
+        self.assertEqual(manifest["version"], "2.4.0")
         self.assertFalse(manifest["name"].startswith(("antigravity", "gemini", "claude", "cursor")))
         self.assertFalse(
             manifest["displayName"].lower().startswith(("antigravity", "gemini", "claude", "cursor"))
@@ -1821,6 +2132,7 @@ assert(!matchesExactApprovalKw("Allow once", "Allow"), "Allow once must not matc
         skill_txt = SKILL_MD.read_text(encoding="utf-8")
         self.assertTrue(skill_txt.startswith("---\nname: orbit\n"))
         self.assertLess(len(skill_txt.splitlines()), 100)
+        self.assertTrue((REPO_ROOT / "skills" / "orbit" / "references" / "prompt-recipes.md").is_file())
 
     def test_install_sh_syntax_and_worktree_exclude(self) -> None:
         main_repo = Path(self.tmpdir.name) / "main-repo"

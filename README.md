@@ -54,7 +54,9 @@ Nothing is hardcoded—Orbit resolves settings across **4 layered levels** (`CLI
 | `--mode` | `task` | `ORBIT_MODE` | `task` (cloud sandbox / deep review) or `chat` (fast interactive chat) |
 | `--model` | `Neon` | `ORBIT_MODEL` | Any model label in Gemini Web's menu (e.g. `Hydrogen`, `Neon`, `Carbon`), or `auto` |
 | `--thinking` | `auto` | `ORBIT_THINKING` | Chat mode nested Thinking level (`auto`, `low`, `medium`, `high`); Task mode keeps default |
-| `--context` | `auto` | `ORBIT_CONTEXT` | `auto` (`<=5KB` inline, `>5KB` CDP file upload), `diff`, `upload`, `github` (via Import Code dialog), `none` |
+| `--context` | `auto` | `ORBIT_CONTEXT` | `auto` (`<=5KB` inline, `>5KB` CDP file upload), `diff`, `upload`, `github` (via Import Code dialog + safe committed-diff fallback), `none` |
+| `--preset` | `none` | `ORBIT_PRESET` | Optional structured review protocol (`none`, `audit`, `recheck`, `premortem`, `research`) with Zero-Trust commit anchor, falsification-first rubric, and Task sandbox hygiene |
+| `--base` | *(unset)* | *(CLI)* | Git base ref/range for delta diffs (`origin/main`, `a..b`, or `auto` for `last_commit..HEAD`) |
 
 ```bash
 # Inspect effective resolved configuration
@@ -101,7 +103,9 @@ python3 skills/orbit/scripts/orbit.py --mode chat --model Carbon --thinking low 
 - **Zero External Dependencies, Proxy-Immune CDP**: Pure Python 3.9+ standard library (`orbit_lib/` package, `socket` RFC 6455 WebSocket + `ProxyHandler({})` direct `127.0.0.1` HTTP). Resilient when Clash, Surge, Mihomo, or corporate `HTTP_PROXY` variables are active.
 - **Silent CDP File Upload (Zero Forced `git push`)**: `--context auto` packages status, diff stat, unified diff (including untracked files), and message into `orbit-bundle-rNN.md` when `>5KB` and uploads it silently via `DOM.setFileInputFiles` + `Page.setInterceptFileChooserDialog`.
 - **Pre-Flight Secret Scanner & `--redact`**: Blocks `.env*`, `*.pem`, `*.key`, `*.secret`, `keys/*`, `*credentials*.json`, API tokens, and custom `.orbitignore` globs (`exit 15`); `--redact` physically strips matched sensitive file diffs and masks inline secrets.
-- **1-to-1 Session Binding & Human Mid-Thread Takeover**: Automatically binds `ANTIGRAVITY_CONVERSATION_ID` (`conv:<uuid>`) to one `gemini.google.com/app/<id>` tab. `--mode`, `--model`, and `--thinking` configure the thread on Round 1; follow-up rounds respect manual browser switches (e.g., human changes `Neon -> Carbon` in Chrome) without resetting them (`--apply-settings` overrides explicitly). Also includes privacy-filtered `--inspect-dom` diagnostics.
+- **1-to-1 Session Binding & Human Mid-Thread Takeover**: Automatically binds `ANTIGRAVITY_CONVERSATION_ID` (`conv:<uuid>`) to one `gemini.google.com/app/<id>` tab. `--mode`, `--model`, and `--thinking` configure the thread on Round 1; follow-up rounds respect manual browser switches (e.g., `Neon -> Carbon`) without resetting them (`--apply-settings` overrides explicitly).
+- **Focus-Emulated Background Execution & Self-Healing Transport**: Uses `Emulation.setFocusEmulationEnabled` + Quill-safe draft clearing so hidden tabs submit reliably without stealing desktop focus; separates Send vs. Stop controls to prevent aborting active runs; recovers cleanly from stuck Stop buttons via response action-bar signals, duplicate thread tabs, and transient WebSocket disconnects; extracts KaTeX math losslessly to `$...$` / `$$...$$`.
+- **Advanced Structured Protocols (`--preset` & `prompt-recipes.md`)**: Opt-in `audit`, `recheck`, `premortem`, and `research` presets enforce Zero-Trust commit anchoring (`BLOCKED_STALE_SNAPSHOT`), falsification-first critique, Task read-only sandbox hygiene, and machine-readable `VERDICT:` headers alongside `--base auto` multi-commit delta diffs and `round >= 12` thread health rollover nudges.
 
 ## Quality & Tests
 

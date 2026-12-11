@@ -20,6 +20,7 @@ class OrbitConfig:
     model: str
     thinking: str
     context: str
+    preset: str
     timeout: float
     port: int
     profile_dir: Path
@@ -82,6 +83,7 @@ def _env_overrides() -> Dict[str, Any]:
         "model": os.environ.get("ORBIT_MODEL"),
         "thinking": os.environ.get("ORBIT_THINKING"),
         "context": os.environ.get("ORBIT_CONTEXT"),
+        "preset": os.environ.get("ORBIT_PRESET"),
         "expect_model": os.environ.get("ORBIT_EXPECT_MODEL"),
         "profile_dir": os.environ.get("ORBIT_PROFILE_DIR"),
         "data_dir": os.environ.get("ORBIT_DATA_DIR"),
@@ -130,10 +132,11 @@ def load_config(
                 merged[key] = val
 
     return OrbitConfig(
-        mode=str(merged.get("mode", "task")),
+        mode=str(merged.get("mode", "task")).strip().lower() or "task",
         model=str(merged.get("model", "Neon")),
         thinking=str(merged.get("thinking", "auto")),
-        context=str(merged.get("context", "auto")),
+        context=str(merged.get("context", "auto")).strip().lower() or "auto",
+        preset=str(merged.get("preset", "none")).strip().lower() or "none",
         timeout=float(merged.get("timeout", 900.0)),
         port=int(merged.get("port", DEFAULT_CDP_PORT)),
         profile_dir=Path(str(merged["profile_dir"])),

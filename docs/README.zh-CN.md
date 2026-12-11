@@ -54,7 +54,9 @@ Orbit 所有运行参数**均不写死**，按 **4 层优先级**生效（`CLI �
 | `--mode` | `task` | `ORBIT_MODE` | `task`（深度任务模式）或 `chat`（轻量对话模式） |
 | `--model` | `Neon` | `ORBIT_MODEL` | Gemini 网页端模型菜单任意名称（如 `Hydrogen`、`Neon`、`Carbon`），或 `auto` |
 | `--thinking` | `auto` | `ORBIT_THINKING` | 对话模式模型菜单内的「思考等级」（`auto`、`low`、`medium`、`high`）；任务模式保持默认 |
-| `--context` | `auto` | `ORBIT_CONTEXT` | `auto`（`<=5KB` 内联、`>5KB` 无弹窗附件上传）、`diff`、`upload`、`github`（自动通过「导入代码」拉取分支）、`none` |
+| `--context` | `auto` | `ORBIT_CONTEXT` | `auto`（`<=5KB` 内联、`>5KB` 无弹窗附件上传）、`diff`、`upload`、`github`（自动通过「导入代码」拉取分支，失败时可安全回退已提交增量 Diff）、`none` |
+| `--preset` | `none` | `ORBIT_PRESET` | 可选高阶协作协议（`none`、`audit`、`recheck`、`premortem`、`research`），内建零信任 commit 锚定、证伪优先反顺从、Task 只读沙箱卫生与 `VERDICT:` 机读头 |
+| `--base` | *(不设)* | *(CLI)* | 指定增量 Diff 基线或区间（如 `origin/main`、`a..b`，或 `auto` 自动计算 `last_commit..HEAD`） |
 
 ```bash
 # 查看当前目录最终生效的完整配置
@@ -98,7 +100,8 @@ python3 skills/orbit/scripts/orbit.py --mode chat --model Carbon --thinking low 
 1. **极简纯原语，告别重型状态机**：只有 3 个退出码（`0` 成功返回回复、`2` 浏览器/登录/审批中断、`15` 敏感信息拦截），砍掉硬编码模板与外部状态机，让本地 `agy` 自主完成理解、求证、反驳（`--context none`）或停机问人。
 2. **模块化零依赖 + 绕代理 CDP**：核心拆分为职责单一的 `orbit_lib/` 包（纯 Python 3.9+ 标准库实现 `RFC 6455` WebSocket 与 `ProxyHandler({})` 直连），在 Clash / Surge / Mihomo 与 Strict `mypy` + `ruff` 规范下稳定运行。
 3. **无弹窗静默传包（零强制 `git push`）**：`--context auto` 超 `5KB` 自动走 CDP `DOM.setFileInputFiles` + `Page.setInterceptFileChooserDialog` 无弹窗上传 `orbit-bundle-rNN.md`。
-4. **1 对 1 会话自动绑定 & 人工中途接管尊重**：自动按 `ANTIGRAVITY_CONVERSATION_ID`（`conv:<uuid>`）持久绑定唯一网页线程。`--mode` / `--model` / `--thinking` 仅在新建线程第 1 轮自动设定；后续轮次保留网页端当前状态（若你在 Chrome 里手动把 `Neon` 切到 `Carbon`，后续轮次顺着 `Carbon` 跑，绝不强行重置；需强制覆盖传 `--apply-settings`）。
+4. **1 对 1 会话绑定、后台免打扰交互与自愈传输**：自动按 `ANTIGRAVITY_CONVERSATION_ID`（`conv:<uuid>`）绑定唯一网页线程，首轮设定参数后尊重人工中途切模型（`--apply-settings` 可强制覆盖）；启用 Chromium 焦点模拟 + Quill 安全清稿避免后台提交失效与抢焦；严格隔离发送/停止按钮、多信号识别滞留 `停止回答` 与内联安全确认卡、择优规避重复僵尸标签页、轮询途中 WebSocket 瞬断自动重连，并无损提取 KaTeX 公式为标准 `$...$` / `$$...$$`。
+5. **先进对抗协作协议（`--preset` 与 `--base auto`）**：内置可选 `audit` / `recheck` / `premortem` / `research` 协议与 `references/prompt-recipes.md`（零信任快照校验防盲审、先证伪再签字、Task 禁 `rm` 沙箱卫生、多 commit 增量 Diff、长线程 `round >= 12` 蒸馏换棒提示）。
 5. **严格外发脱敏与隐私防护**：拦截 `.env*`、`*.pem`、`*.key`、`*.secret`、`keys/*`、`*credentials*.json`、密钥正则及 `.orbitignore` 自定义规则（`exit 15`）；开启 `--redact` 时物理剥离整块敏感文件 diff 并脱敏内联密钥；`--inspect-dom` 自动剔除侧边栏历史对话标题。
 
 ## 工程质量检查与单测

@@ -256,6 +256,11 @@ class CDPSession:
         result_obj = res.get("result", {})
         return result_obj.get("value") if isinstance(result_obj, dict) else None
 
+    def set_focus_emulation(self, enabled: bool = True) -> None:
+        """Enable Chromium focus emulation so background tabs handle edits/clicks reliably."""
+        with contextlib.suppress(CDPError):
+            self.call("Emulation.setFocusEmulationEnabled", {"enabled": enabled})
+
     def close(self) -> None:
         """Close the underlying WebSocket connection."""
         self._ws.close()
@@ -402,6 +407,76 @@ def create_new_tab(port: int, url: str) -> Dict[str, Any]:
     raise CDPError("Created target via browser CDP, but target was not found in /json/list")
 
 
+def _is_generic_gemini_title(title: str) -> bool:
+    """Return True for placeholder/unhydrated Gemini tab titles."""
+    cleaned = title.strip().lower()
+    return cleaned in ("", "google gemini", "gemini")
+
+
+def _select_best_matching_tab(
+    pages: List[Dict[str, Any]],
+    saved_tid: str,
+    saved_tab_id: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    """Prefer hydrated exact tab match when multiple Chrome tabs share the same thread URL."""
+    matching = [p for p in pages if extract_thread_id(str(p.get("url", ""))) == saved_tid]
+    if not matching:
+        return None
+    if len(matching) == 1:
+        return matching[0]
+
+    def _rank(item: Tuple[int, Dict[str, Any]]) -> Tuple[int, int, int]:
+        idx, page = item
+        hydrated_title = 0 if not _is_generic_gemini_title(str(page.get("title") or "")) else 1
+        same_id = 0 if (saved_tab_id and page.get("id") == saved_tab_id) else 1
+        return (hydrated_title, same_id, idx)
+
+    return min(enumerate(matching), key=_rank)[1]
+
+
+def count_matching_thread_tabs(port: int, thread_url: Optional[str]) -> int:
+    """Return number of open Chrome page tabs pointing to the same Gemini thread ID."""
+    tid = extract_thread_id(thread_url or "")
+    if not tid:
+        return 0
+    try:
+        raw_targets = cdp_http_json(port, "/json/list", timeout=3.0)
+    except CDPError:
+        return 0
+    if not isinstance(raw_targets, list):
+        return 0
+    return sum(
+        1
+        for t in raw_targets
+        if isinstance(t, dict) and t.get("type") == "page" and extract_thread_id(str(t.get("url", ""))) == tid
+    )
+
+
+def find_bound_tab_ws_url(
+    port: int,
+    saved_tab_id: Optional[str],
+    thread_url: Optional[str],
+) -> Optional[str]:
+    """Re-discover WebSocket URL for a bound tab after a transient CDP disconnect."""
+    try:
+        raw_targets = cdp_http_json(port, "/json/list", timeout=5.0)
+    except CDPError:
+        return None
+    if not isinstance(raw_targets, list):
+        return None
+    pages = [t for t in raw_targets if isinstance(t, dict) and t.get("type") == "page"]
+    saved_tid = extract_thread_id(thread_url or "")
+    if saved_tid:
+        best = _select_best_matching_tab(pages, saved_tid, saved_tab_id)
+        if best and isinstance(best.get("webSocketDebuggerUrl"), str):
+            return str(best["webSocketDebuggerUrl"])
+    if saved_tab_id:
+        for page in pages:
+            if page.get("id") == saved_tab_id and isinstance(page.get("webSocketDebuggerUrl"), str):
+                return str(page["webSocketDebuggerUrl"])
+    return None
+
+
 def open_or_reuse_tab(
     port: int,
     existing_record: Optional[Dict[str, Any]],
@@ -418,17 +493,24 @@ def open_or_reuse_tab(
         saved_tid = extract_thread_id(saved_url)
 
         if saved_tid:
-            for page in pages:
-                if extract_thread_id(str(page.get("url", ""))) == saved_tid:
-                    return page, False, saved_url
+            best = _select_best_matching_tab(
+                pages,
+                saved_tid,
+                str(saved_tab_id) if isinstance(saved_tab_id, str) else None,
+            )
+            if best is not None:
+                return best, False, saved_url
             for page in pages:
                 if page.get("id") == saved_tab_id and "gemini.google.com" in str(page.get("url", "")):
                     return page, False, saved_url
             return create_new_tab(port, saved_url), False, saved_url
 
     if reuse_any_gemini:
-        for page in pages:
-            if "gemini.google.com" in str(page.get("url", "")):
-                return page, False, None
+        gemini_pages = [p for p in pages if "gemini.google.com" in str(p.get("url", ""))]
+        if gemini_pages:
+            gemini_pages.sort(
+                key=lambda p: 0 if not _is_generic_gemini_title(str(p.get("title") or "")) else 1
+            )
+            return gemini_pages[0], False, None
 
     return create_new_tab(port, GEMINI_APP_URL), True, None

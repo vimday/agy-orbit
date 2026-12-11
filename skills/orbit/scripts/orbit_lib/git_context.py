@@ -6,7 +6,7 @@ import hashlib
 import re
 import subprocess
 from pathlib import Path
-from typing import List, Optional, TypedDict
+from typing import List, Optional, Tuple, TypedDict
 
 
 class GitSnapshot(TypedDict):
@@ -18,6 +18,7 @@ class GitSnapshot(TypedDict):
     repo_url: str
     branch: str
     commit: str
+    diff_range: str
     status_short: str
     diff_stat: str
     diff_patch: str
@@ -61,7 +62,37 @@ def run_git(args: List[str], cwd: Optional[Path] = None) -> str:
         return ""
 
 
-def collect_git_snapshot(cwd: Optional[Path] = None) -> GitSnapshot:
+def collect_committed_range_diff(
+    root_path: Path,
+    base_ref: str,
+    head_ref: str = "HEAD",
+) -> Tuple[str, str, List[str], str]:
+    """Collect tracked committed diff between base_ref and head_ref (never includes untracked files)."""
+    clean_base = base_ref.strip()
+    if not clean_base:
+        return "", "", [], ""
+    if ".." in clean_base:
+        diff_range = clean_base
+        diff_arg = clean_base
+    else:
+        resolved_base = run_git(["rev-parse", "--short", f"{clean_base}^{{commit}}"], cwd=root_path)
+        resolved_head = run_git(["rev-parse", "--short", f"{head_ref}^{{commit}}"], cwd=root_path)
+        if not resolved_base or not resolved_head or resolved_base == resolved_head:
+            return "", "", [], ""
+        diff_range = f"{resolved_base}..{resolved_head}"
+        diff_arg = diff_range
+
+    diff_stat = run_git(["diff", "--stat", diff_arg], cwd=root_path)
+    diff_patch = run_git(["diff", diff_arg], cwd=root_path)
+    raw_names = run_git(["diff", "--name-only", diff_arg], cwd=root_path)
+    changed_files = [ln.strip() for ln in raw_names.splitlines() if ln.strip()]
+    return diff_range, diff_stat, changed_files, diff_patch
+
+
+def collect_git_snapshot(
+    cwd: Optional[Path] = None,
+    diff_base: Optional[str] = None,
+) -> GitSnapshot:
     """Collect tracked and untracked changes + deterministic SHA-256 fingerprint."""
     base_dir = (cwd or Path.cwd()).resolve()
     top = run_git(["rev-parse", "--show-toplevel"], cwd=base_dir)
@@ -73,6 +104,7 @@ def collect_git_snapshot(cwd: Optional[Path] = None) -> GitSnapshot:
             repo_url="",
             branch="HEAD",
             commit="UNCOMMITTED",
+            diff_range="",
             status_short="",
             diff_stat="",
             diff_patch="",
@@ -88,18 +120,40 @@ def collect_git_snapshot(cwd: Optional[Path] = None) -> GitSnapshot:
     repo_name = root_path.name if top else (remote.rstrip("/").split("/")[-1] if remote else "workspace")
 
     status_short = run_git(["status", "--short"], cwd=root_path)
-    diff_stat = run_git(["diff", "HEAD", "--stat"], cwd=root_path) or run_git(
-        ["diff", "--stat"], cwd=root_path
-    )
-    diff_patch = run_git(["diff", "HEAD"], cwd=root_path) or run_git(["diff"], cwd=root_path)
-    if not diff_patch and commit != "UNCOMMITTED":
-        diff_stat = run_git(["show", "--stat", "--format=", "HEAD"], cwd=root_path)
-        diff_patch = run_git(["show", "--format=", "HEAD"], cwd=root_path)
+    diff_range = ""
+    diff_stat = ""
+    diff_patch = ""
+    tracked_names = ""
+    clean_base = (diff_base or "").strip()
+
+    if clean_base:
+        if ".." in clean_base:
+            diff_range = clean_base
+            diff_stat = run_git(["diff", "--stat", clean_base], cwd=root_path)
+            diff_patch = run_git(["diff", clean_base], cwd=root_path)
+            tracked_names = run_git(["diff", "--name-only", clean_base], cwd=root_path)
+        else:
+            resolved_base = run_git(["rev-parse", "--short", f"{clean_base}^{{commit}}"], cwd=root_path)
+            if resolved_base:
+                diff_range = f"{resolved_base}..{commit}"
+                diff_stat = run_git(["diff", resolved_base, "--stat"], cwd=root_path)
+                diff_patch = run_git(["diff", resolved_base], cwd=root_path)
+                tracked_names = run_git(["diff", "--name-only", resolved_base], cwd=root_path)
+
+    if not diff_range:
+        diff_stat = run_git(["diff", "HEAD", "--stat"], cwd=root_path) or run_git(
+            ["diff", "--stat"], cwd=root_path
+        )
+        diff_patch = run_git(["diff", "HEAD"], cwd=root_path) or run_git(["diff"], cwd=root_path)
+        tracked_names = run_git(["diff", "--name-only", "HEAD"], cwd=root_path)
+        if not diff_patch and commit != "UNCOMMITTED":
+            diff_stat = run_git(["show", "--stat", "--format=", "HEAD"], cwd=root_path)
+            diff_patch = run_git(["show", "--format=", "HEAD"], cwd=root_path)
+            tracked_names = run_git(["show", "--name-only", "--format=", "HEAD"], cwd=root_path)
+            if diff_patch:
+                diff_range = commit
 
     changed_files: List[str] = []
-    tracked_names = run_git(["diff", "--name-only", "HEAD"], cwd=root_path) or run_git(
-        ["show", "--name-only", "--format=", "HEAD"], cwd=root_path
-    )
     for line in tracked_names.splitlines():
         if line.strip():
             changed_files.append(line.strip())
@@ -163,6 +217,7 @@ def collect_git_snapshot(cwd: Optional[Path] = None) -> GitSnapshot:
         repo_url=remote,
         branch=branch,
         commit=commit,
+        diff_range=diff_range,
         status_short=status_short,
         diff_stat=diff_stat,
         diff_patch=diff_patch,

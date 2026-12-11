@@ -28,9 +28,11 @@ from orbit_lib.cdp import (  # noqa: E402
     CDPSession,
     WebSocketConnection,
     cdp_http_json,
+    count_matching_thread_tabs,
     create_new_tab,
     ensure_reviewer_browser,
     extract_thread_id,
+    find_bound_tab_ws_url,
     find_chrome_binary,
     open_or_reuse_tab,
 )
@@ -56,8 +58,13 @@ from orbit_lib.constants import (  # noqa: E402
     GEMINI_APP_URL,
     SECRET_PATTERNS,
 )
-from orbit_lib.git_context import collect_git_snapshot, normalize_github_url, run_git  # noqa: E402
-from orbit_lib.payload import build_payload  # noqa: E402
+from orbit_lib.git_context import (  # noqa: E402
+    collect_committed_range_diff,
+    collect_git_snapshot,
+    normalize_github_url,
+    run_git,
+)
+from orbit_lib.payload import build_payload, extract_verdict  # noqa: E402
 from orbit_lib.security import (  # noqa: E402
     load_orbitignore_globs,
     scan_outbound_payload,
@@ -83,7 +90,9 @@ __all__ = [
     "build_arg_parser",
     "build_payload",
     "cdp_http_json",
+    "collect_committed_range_diff",
     "collect_git_snapshot",
+    "count_matching_thread_tabs",
     "create_new_tab",
     "default_config_dir",
     "default_config_path",
@@ -91,6 +100,8 @@ __all__ = [
     "ensure_reviewer_browser",
     "ensure_utf8_stdio",
     "extract_thread_id",
+    "extract_verdict",
+    "find_bound_tab_ws_url",
     "find_chrome_binary",
     "import_github_repo_via_cdp",
     "inspect_dom_diagnostics",

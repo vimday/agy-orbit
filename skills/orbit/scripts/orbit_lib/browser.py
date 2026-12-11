@@ -7,13 +7,15 @@ import json
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .cdp import CDPError, CDPSession, extract_thread_id
 from .constants import (
     EXACT_APPROVAL_KEYWORDS,
     FAILED_UPLOAD_KEYWORDS,
     GEMINI_APP_URL,
+    INLINE_APPROVAL_PHRASES,
+    STOP_BUTTON_KEYWORDS,
     THINKING_LEVEL_ALIASES,
 )
 
@@ -63,6 +65,21 @@ def inspect_page_state(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[str, 
             return;
           }}
           if (node.nodeType !== 1) return;
+          if (node.classList && (node.classList.contains("katex-display") || node.classList.contains("katex"))) {{
+            const ann = node.querySelector('annotation[encoding="application/x-tex"], annotation');
+            const tex = ann ? (ann.textContent || "").trim() : "";
+            if (tex) {{
+              const isBlock = node.classList.contains("katex-display") ||
+                Boolean(node.querySelector('math[display="block"]')) ||
+                Boolean(node.closest("math-block, .math-block"));
+              out.push(isBlock ? ("\\n$$\\n" + tex + "\\n$$\\n") : ("$" + tex + "$"));
+              return;
+            }}
+          }}
+          if (node.classList && node.classList.contains("katex-html")) {{
+            const pNode = node.parentNode;
+            if (pNode && pNode.querySelector && pNode.querySelector(".katex-mathml")) return;
+          }}
           const tag = node.tagName.toLowerCase();
           if (tag === "pre") {{
             const codeEl = node.querySelector("code");
@@ -157,6 +174,29 @@ def inspect_page_state(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[str, 
         if (activeModel) break;
       }}
 
+      const modelResponses = Array.from(document.querySelectorAll('model-response, [data-message-author-role="model"]'));
+      const lastMR = modelResponses.length ? modelResponses[modelResponses.length - 1] : null;
+      const lastResponseHasActions = Boolean(
+        lastMR &&
+        Array.from(
+          lastMR.querySelectorAll(
+            'copy-button, button[aria-label*="Copy" i], button[aria-label*="复制"], button[aria-label*="複製"], button[aria-label*="コピー"]'
+          )
+        ).some(isVisible)
+      );
+      const lastResponseHasSpinner = Boolean(
+        lastMR &&
+        Array.from(
+          lastMR.querySelectorAll('mat-progress-bar, mat-spinner, [role="progressbar"], .thinking-progress')
+        ).some(isVisible)
+      );
+      const lastResponseThinkingDone = Boolean(
+        lastMR &&
+        Array.from(lastMR.querySelectorAll('.thinking-header')).some(
+          el => el.classList.contains("done") || el.classList.contains("completed")
+        )
+      );
+
       let responses = [];
       for (const sel of cfg.response_containers) {{
         const found = Array.from(document.querySelectorAll(sel))
@@ -238,6 +278,54 @@ def inspect_page_state(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[str, 
         if (approvalPrompt) break;
       }}
 
+      const inlineApprovalPhrases = {json.dumps(list(INLINE_APPROVAL_PHRASES))};
+      if (!approvalPrompt && lastMR) {{
+        const inlineExcludeSel = [
+          '.thinking-header',
+          '.spark-thinking-container',
+          'message-actions',
+          'pre',
+          'code',
+          ...cfg.thought_containers
+        ].join(", ");
+        const inlineBtns = Array.from(lastMR.querySelectorAll('button, [role="button"]')).filter(b => {{
+          if (!isVisible(b)) return false;
+          if (b.disabled || b.getAttribute("aria-disabled") === "true") return false;
+          if (b.classList.contains("done") || b.classList.contains("completed")) return false;
+          if (b.closest(inlineExcludeSel)) return false;
+          return true;
+        }});
+        let matchedInlineBtn = null;
+        for (const b of inlineBtns) {{
+          const txt = (b.innerText || "").trim();
+          const aria = (b.getAttribute("aria-label") || "").trim();
+          for (const kw of cfg.approval_keywords) {{
+            if (matchesApprovalKw(txt, kw) || matchesApprovalKw(aria, kw)) {{
+              matchedInlineBtn = kw;
+              break;
+            }}
+          }}
+          if (!matchedInlineBtn) {{
+            const exactLabel = txt || aria;
+            for (const kw of exactApprovalKws) {{
+              if (matchesExactApprovalKw(exactLabel, kw)) {{
+                matchedInlineBtn = kw;
+                break;
+              }}
+            }}
+          }}
+          if (matchedInlineBtn) break;
+        }}
+        const lastMRText = (lastMR.innerText || "").trim().replace(/\\s+/g, " ");
+        const lastMRLow = lastMRText.toLowerCase();
+        const matchedInlinePhrase = inlineApprovalPhrases.find(p => lastMRLow.includes(p.toLowerCase()));
+        if (matchedInlinePhrase && (!lastResponseHasActions || Boolean(matchedInlineBtn))) {{
+          approvalPrompt = matchedInlineBtn || matchedInlinePhrase;
+        }} else if (!lastResponseHasActions && matchedInlineBtn) {{
+          approvalPrompt = matchedInlineBtn;
+        }}
+      }}
+
       let errorBanner = null;
       const recentTail = bodyText.slice(-2000);
       for (const errKw of cfg.error_banners) {{
@@ -267,13 +355,33 @@ def inspect_page_state(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[str, 
         return parts.join(" ").trim();
       }};
 
+      const stopKws = {json.dumps(list(STOP_BUTTON_KEYWORDS))};
+      const isStopControl = (el) => {{
+        if (!el) return false;
+        const host = el.closest('gem-icon-button, .send-button, [data-test-id="send-button-container"]');
+        if (el.classList.contains("stop") || (host && host.classList.contains("stop"))) return true;
+        const combined = (
+          (el.getAttribute("aria-label") || "") + " " +
+          (el.getAttribute("title") || "") + " " +
+          (el.innerText || "")
+        ).toLowerCase();
+        return stopKws.some(k => combined.includes(k));
+      }};
+
       let sendButtonState = "missing";
       let sendButtonTooltip = "";
+      let sawStopSendBtn = false;
+      let stopSendTip = "";
       for (const sel of (cfg.send_button || [])) {{
         for (const btn of document.querySelectorAll(sel)) {{
           if (!isVisible(btn)) continue;
           const host = btn.closest('gem-icon-button, [data-test-id="send-button-container"]');
           const container = btn.closest('[data-test-id="send-button-container"]');
+          if (isStopControl(btn)) {{
+            sawStopSendBtn = true;
+            stopSendTip = resolveDescribedTooltip(btn) || (btn.getAttribute("aria-label") || "").trim();
+            continue;
+          }}
           const isDisabled = Boolean(
             btn.disabled ||
             btn.getAttribute("aria-disabled") === "true" ||
@@ -285,6 +393,10 @@ def inspect_page_state(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[str, 
           break;
         }}
         if (sendButtonState !== "missing") break;
+      }}
+      if (sendButtonState === "missing" && sawStopSendBtn) {{
+        sendButtonState = "stop";
+        sendButtonTooltip = stopSendTip;
       }}
 
       let chromeError = "";
@@ -323,6 +435,10 @@ def inspect_page_state(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[str, 
         isGenerating: Boolean(stopBtn) || Boolean(progressNode),
         hasStopButton: Boolean(stopBtn),
         hasProgress: Boolean(progressNode),
+        lastResponseHasActions,
+        lastResponseHasSpinner,
+        lastResponseThinkingDone,
+        documentVisibility: document.visibilityState || "",
         responseCount: responses.length,
         lastResponse: responses.length > 0 ? responses[responses.length - 1] : "",
         userQueryCount,
@@ -382,13 +498,32 @@ def inspect_dom_diagnostics(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[
       const fileInputs = document.querySelectorAll('input[type="file"]').length;
       const composerEl = pickVis(cfg.composer || []);
       const composerCharCount = composerEl ? (composerEl.innerText || "").trim().length : 0;
+      const stopKws = {json.dumps(list(STOP_BUTTON_KEYWORDS))};
+      const isStopCtrl = (el) => {{
+        if (!el) return false;
+        const host = el.closest('gem-icon-button, .send-button, [data-test-id="send-button-container"]');
+        if (el.classList.contains("stop") || (host && host.classList.contains("stop"))) return true;
+        const combined = (
+          (el.getAttribute("aria-label") || "") + " " +
+          (el.getAttribute("title") || "") + " " +
+          (el.innerText || "")
+        ).toLowerCase();
+        return stopKws.some(k => combined.includes(k));
+      }};
       let sendButtonState = "missing";
       let sendButtonTooltip = "";
+      let sawStopCtrl = false;
+      let stopCtrlTip = "";
       for (const sel of (cfg.send_button || [])) {{
         for (const btn of document.querySelectorAll(sel)) {{
           if (!isVis(btn)) continue;
           const host = btn.closest('gem-icon-button, [data-test-id="send-button-container"]');
           const container = btn.closest('[data-test-id="send-button-container"]');
+          if (isStopCtrl(btn)) {{
+            sawStopCtrl = true;
+            stopCtrlTip = resolveTip(btn) || (btn.getAttribute("aria-label") || "").trim();
+            continue;
+          }}
           const isDis = Boolean(
             btn.disabled ||
             btn.getAttribute("aria-disabled") === "true" ||
@@ -400,6 +535,10 @@ def inspect_dom_diagnostics(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[
           break;
         }}
         if (sendButtonState !== "missing") break;
+      }}
+      if (sendButtonState === "missing" && sawStopCtrl) {{
+        sendButtonState = "stop";
+        sendButtonTooltip = stopCtrlTip;
       }}
       let activeModel = "";
       for (const sel of (cfg.model_selector || [])) {{
@@ -915,6 +1054,18 @@ def _close_import_dialog(cdp: CDPSession, selectors: Dict[str, Any]) -> None:
     """
     if cdp.eval_js(still_open_js):
         _dismiss_overlay(cdp)
+        time.sleep(0.2)
+    if cdp.eval_js(still_open_js):
+        with contextlib.suppress(CDPError):
+            cdp.eval_js(
+                """(() => {
+                  const bd = document.querySelector('.cdk-overlay-backdrop');
+                  if (bd) { bd.click(); return true; }
+                  return false;
+                })()"""
+            )
+        time.sleep(0.2)
+        _dismiss_overlay(cdp)
 
 
 def import_github_repo_via_cdp(
@@ -926,6 +1077,7 @@ def import_github_repo_via_cdp(
     reason_out: Optional[List[str]] = None,
 ) -> bool:
     """Attach a GitHub repository/branch via Gemini Web's Import Code dialog."""
+    cdp.set_focus_emulation(True)
 
     def _fail(reason: str) -> bool:
         if reason_out is not None:
@@ -1370,6 +1522,52 @@ def _dispatch_composer_input_event(cdp: CDPSession, selectors: Dict[str, Any]) -
         cdp.eval_js(js)
 
 
+def _cdp_mouse_click_send_button(cdp: CDPSession, selectors: Dict[str, Any]) -> bool:
+    """Click the active non-stop Send button using real CDP mouse coordinates."""
+    coords_js = f"""
+    (() => {{
+      const sels = {json.dumps(selectors["send_button"])};
+      const stopKws = {json.dumps(list(STOP_BUTTON_KEYWORDS))};
+      const isStop = (el) => {{
+        const host = el.closest('gem-icon-button, .send-button, [data-test-id="send-button-container"]');
+        if (el.classList.contains("stop") || (host && host.classList.contains("stop"))) return true;
+        const combined = (
+          (el.getAttribute("aria-label") || "") + " " +
+          (el.getAttribute("title") || "") + " " +
+          (el.innerText || "")
+        ).toLowerCase();
+        return stopKws.some(k => combined.includes(k));
+      }};
+      for (const sel of sels) {{
+        for (const btn of document.querySelectorAll(sel)) {{
+          const r = btn.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) continue;
+          if (isStop(btn)) continue;
+          if (btn.disabled || btn.getAttribute("aria-disabled") === "true") continue;
+          return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }};
+        }}
+      }}
+      return null;
+    }})()
+    """
+    pos = cdp.eval_js(coords_js)
+    if not isinstance(pos, dict) or "x" not in pos or "y" not in pos:
+        return False
+    x = float(pos["x"])
+    y = float(pos["y"])
+    with contextlib.suppress(CDPError):
+        cdp.call(
+            "Input.dispatchMouseEvent",
+            {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1},
+        )
+        cdp.call(
+            "Input.dispatchMouseEvent",
+            {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1},
+        )
+        return True
+    return False
+
+
 def submit_prompt(
     cdp: CDPSession,
     selectors: Dict[str, Any],
@@ -1380,7 +1578,17 @@ def submit_prompt(
     verify_wait: float = 5.0,
 ) -> None:
     """Focus composer, inject prompt text, click Send with readiness polling, and verify submission."""
+    cdp.set_focus_emulation(True)
     baseline = inspect_page_state(cdp, selectors)
+    if (
+        str(baseline.get("sendButtonState") or "") == "stop"
+        and bool(baseline.get("hasStopButton"))
+        and not bool(baseline.get("lastResponseHasActions"))
+    ):
+        raise CDPError(
+            f"Gemini is still generating on {baseline.get('href', GEMINI_APP_URL)} "
+            "(send button is in Stop state) — wait or run with --collect-only before sending a new prompt."
+        )
     base_resp_count = int(baseline.get("responseCount", 0))
     base_last_resp = str(baseline.get("lastResponse") or "").strip()
     base_uq_count = int(baseline.get("userQueryCount", 0))
@@ -1404,8 +1612,20 @@ def submit_prompt(
                 selObj.removeAllRanges();
                 selObj.addRange(range);
               }} else {{
-                selObj.selectAllChildren(el);
-                selObj.deleteFromDocument();
+                if (document.execCommand) {{
+                  try {{
+                    document.execCommand("selectAll", false, null);
+                    document.execCommand("delete", false, null);
+                  }} catch (_e) {{}}
+                }}
+                if ((el.innerText || "").trim().length > 0) {{
+                  selObj.selectAllChildren(el);
+                  selObj.deleteFromDocument();
+                }}
+                if ((el.innerText || "").trim().length > 0) {{
+                  el.innerHTML = "<p><br></p>";
+                  el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+                }}
               }}
             }}
             return preserve && (el.innerText || "").trim().length > 0 ? "nonempty" : "ok";
@@ -1510,6 +1730,17 @@ def submit_prompt(
     click_send_js = f"""
     (() => {{
       const sels = {json.dumps(selectors["send_button"])};
+      const stopKws = {json.dumps(list(STOP_BUTTON_KEYWORDS))};
+      const isStop = (el) => {{
+        const host = el.closest('gem-icon-button, .send-button, [data-test-id="send-button-container"]');
+        if (el.classList.contains("stop") || (host && host.classList.contains("stop"))) return true;
+        const combined = (
+          (el.getAttribute("aria-label") || "") + " " +
+          (el.getAttribute("title") || "") + " " +
+          (el.innerText || "")
+        ).toLowerCase();
+        return stopKws.some(k => combined.includes(k));
+      }};
       const resolveTip = (el) => {{
         if (!el) return "";
         const idAttr = el.getAttribute("aria-describedby") || "";
@@ -1523,10 +1754,17 @@ def submit_prompt(
         }}
         return parts.join(" ").trim();
       }};
+      let sawStop = false;
+      let stopTip = "";
       for (const sel of sels) {{
         for (const btn of document.querySelectorAll(sel)) {{
           const rect = btn.getBoundingClientRect();
           if (rect.width <= 0 || rect.height <= 0) continue;
+          if (isStop(btn)) {{
+            sawStop = true;
+            stopTip = resolveTip(btn) || (btn.getAttribute("aria-label") || "").trim();
+            continue;
+          }}
           const host = btn.closest('gem-icon-button, [data-test-id="send-button-container"]');
           const container = btn.closest('[data-test-id="send-button-container"]');
           const disabled = Boolean(
@@ -1542,6 +1780,9 @@ def submit_prompt(
           const tip = resolveTip(btn) || resolveTip(host) || resolveTip(container);
           return {{ status: "disabled", tooltip: tip }};
         }}
+      }}
+      if (sawStop) {{
+        return {{ status: "stop", tooltip: stopTip }};
       }}
       return {{ status: "missing", tooltip: "" }};
     }})()
@@ -1565,6 +1806,11 @@ def submit_prompt(
             btn_status = "missing"
             btn_tooltip = ""
 
+        if btn_status == "stop":
+            raise CDPError(
+                f"Gemini send button is currently in Stop state ({btn_tooltip or 'Stop'}) at "
+                f"{baseline.get('href', GEMINI_APP_URL)} — wait or run with --collect-only."
+            )
         if btn_status == "disabled" and is_failed_upload_tooltip(btn_tooltip):
             raise CDPError(
                 f"Gemini send button is disabled ({btn_tooltip}) at {baseline.get('href', GEMINI_APP_URL)}."
@@ -1630,10 +1876,18 @@ def submit_prompt(
         if cur_btn_state == "disabled" and is_failed_upload_tooltip(cur_tip):
             break
 
-        if not retried_click and (time.monotonic() - verify_start) >= 2.0 and cur_btn_state == "ready":
+        if (
+            not retried_click
+            and (time.monotonic() - verify_start) >= min(2.0, verify_wait * 0.4)
+            and cur_btn_state == "ready"
+        ):
             retried_click = True
             with contextlib.suppress(CDPError):
-                cdp.eval_js(click_send_js)
+                cdp.call("Page.bringToFront")
+            _dispatch_composer_input_event(cdp, selectors)
+            if not _cdp_mouse_click_send_button(cdp, selectors):
+                with contextlib.suppress(CDPError):
+                    cdp.eval_js(click_send_js)
 
         if time.monotonic() >= verify_deadline:
             break
@@ -1652,6 +1906,22 @@ def submit_prompt(
     )
 
 
+def _is_transient_ws_error(exc: CDPError) -> bool:
+    """Return True for recoverable CDP WebSocket disconnect/timeout errors."""
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "websocket connection closed",
+            "websocket closed by browser",
+            "websocket read failed",
+            "websocket send failed",
+            "eof during websocket",
+            "timed out waiting for browser response",
+        )
+    )
+
+
 def poll_for_response(
     cdp: CDPSession,
     selectors: Dict[str, Any],
@@ -1661,6 +1931,7 @@ def poll_for_response(
     mode: str,
     timeout_sec: float,
     poll_interval: float = 2.0,
+    reconnect_fn: Optional[Callable[[], Optional[CDPSession]]] = None,
 ) -> Tuple[str, str, Optional[str], Optional[str]]:
     """Poll Gemini Web until generation completes or approval/error banner triggers."""
     stable_needed = 5 if mode == "task" else 2
@@ -1670,52 +1941,97 @@ def poll_for_response(
     current_href = GEMINI_APP_URL
     last_state: Dict[str, Any] = {}
     deadline = time.monotonic() + timeout_sec
+    active_cdp = cdp
+    owned_cdp: Optional[CDPSession] = None
+    reconnect_attempts = 0
+    max_reconnects = 3
 
     time.sleep(min(1.5, poll_interval * 2, max(0.0, timeout_sec * 0.25)))
 
-    while True:
-        state = inspect_page_state(cdp, selectors)
-        last_state = state
-        current_href = str(state.get("href") or current_href)
+    try:
+        while True:
+            try:
+                state = inspect_page_state(active_cdp, selectors)
+                reconnect_attempts = 0
+            except CDPError as exc:
+                if (
+                    reconnect_fn is not None
+                    and _is_transient_ws_error(exc)
+                    and reconnect_attempts < max_reconnects
+                    and time.monotonic() < deadline
+                ):
+                    reconnect_attempts += 1
+                    remaining = max(0.0, deadline - time.monotonic())
+                    time.sleep(min(float(reconnect_attempts), remaining * 0.25))
+                    reconnected = reconnect_fn()
+                    if reconnected is not None:
+                        if owned_cdp is not None:
+                            owned_cdp.close()
+                        owned_cdp = reconnected
+                        active_cdp = reconnected
+                        with contextlib.suppress(CDPError):
+                            active_cdp.call("Page.enable")
+                        active_cdp.set_focus_emulation(True)
+                        continue
+                raise
 
-        if state.get("approvalPrompt"):
-            return (
-                str(state.get("lastResponse", "")),
-                current_href,
-                str(state["approvalPrompt"]),
-                None,
+            last_state = state
+            current_href = str(state.get("href") or current_href)
+
+            if state.get("approvalPrompt"):
+                return (
+                    str(state.get("lastResponse", "")),
+                    current_href,
+                    str(state["approvalPrompt"]),
+                    None,
+                )
+
+            count = int(state.get("responseCount", 0))
+            latest = str(state.get("lastResponse") or "").strip()
+            is_generating = bool(state.get("isGenerating"))
+            err_banner = state.get("errorBanner")
+            send_tip = str(state.get("sendButtonTooltip") or "")
+
+            has_new_output = bool(latest) and (count > baseline_count or latest != baseline_last_text.strip())
+
+            if not is_generating and not has_new_output and is_failed_upload_tooltip(send_tip):
+                raise CDPError(
+                    f"Gemini upload failed before generation started ({send_tip}) at {current_href}."
+                )
+
+            if err_banner and not is_generating and not has_new_output:
+                return latest, current_href, None, str(err_banner)
+
+            stuck_stop_complete = (
+                has_new_output
+                and is_generating
+                and bool(state.get("hasStopButton"))
+                and not bool(state.get("hasProgress"))
+                and not bool(state.get("lastResponseHasSpinner"))
+                and bool(state.get("lastResponseHasActions"))
             )
+            effective_complete = (has_new_output and not is_generating) or stuck_stop_complete
+            required_ticks = max(stable_needed, 5) if stuck_stop_complete else stable_needed
 
-        count = int(state.get("responseCount", 0))
-        latest = str(state.get("lastResponse") or "").strip()
-        is_generating = bool(state.get("isGenerating"))
-        err_banner = state.get("errorBanner")
-        send_tip = str(state.get("sendButtonTooltip") or "")
-
-        has_new_output = bool(latest) and (count > baseline_count or latest != baseline_last_text.strip())
-
-        if not is_generating and not has_new_output and is_failed_upload_tooltip(send_tip):
-            raise CDPError(f"Gemini upload failed before generation started ({send_tip}) at {current_href}.")
-
-        if err_banner and not is_generating and not has_new_output:
-            return latest, current_href, None, str(err_banner)
-
-        if has_new_output and not is_generating:
-            if latest == last_candidate:
-                stable_ticks += 1
-                if stable_ticks >= stable_needed:
-                    return latest, current_href, None, (str(err_banner) if err_banner else None)
+            if effective_complete:
+                if latest == last_candidate:
+                    stable_ticks += 1
+                    if stable_ticks >= required_ticks:
+                        return latest, current_href, None, (str(err_banner) if err_banner else None)
+                else:
+                    last_candidate = latest
+                    stable_ticks = 1
             else:
-                last_candidate = latest
-                stable_ticks = 1
-        else:
-            if latest:
-                last_candidate = latest
-            stable_ticks = 0
+                if latest:
+                    last_candidate = latest
+                stable_ticks = 0
 
-        if time.monotonic() >= deadline:
-            break
-        time.sleep(poll_interval)
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(poll_interval)
+    finally:
+        if owned_cdp is not None:
+            owned_cdp.close()
 
     still_gen = bool(last_state.get("isGenerating"))
     has_partial = bool(last_candidate)

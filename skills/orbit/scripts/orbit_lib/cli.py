@@ -14,18 +14,29 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from . import browser
-from .cdp import CDPError, CDPSession, ensure_reviewer_browser, extract_thread_id, open_or_reuse_tab
+from .cdp import (
+    CDPError,
+    CDPSession,
+    count_matching_thread_tabs,
+    ensure_reviewer_browser,
+    extract_thread_id,
+    find_bound_tab_ws_url,
+    open_or_reuse_tab,
+)
 from .config import load_config, load_selectors, save_config
 from .constants import (
     EXIT_ERROR,
     EXIT_OK,
     EXIT_SECRET_BLOCKED,
     GEMINI_APP_URL,
+    SESSION_HEALTH_ROUND_WARN,
     VALID_CONTEXTS,
     VALID_MODES,
+    VALID_PRESETS,
 )
-from .git_context import collect_git_snapshot, normalize_github_url
-from .payload import build_payload
+from .git_context import collect_committed_range_diff, collect_git_snapshot, normalize_github_url
+from .payload import build_payload, extract_verdict
+from .security import scan_outbound_payload
 from .store import LockedJsonStore, resolve_session_key, safe_slug
 
 
@@ -65,7 +76,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--session",
         help="Explicit 1-to-1 session key (defaults to env conversationId or <repo>:<branch>)",
     )
-    parser.add_argument("--mode", choices=list(VALID_MODES), default=None, help="Gemini Web mode")
+    parser.add_argument(
+        "--mode",
+        type=str.lower,
+        choices=list(VALID_MODES),
+        default=None,
+        help="Gemini Web mode (task or chat; case-insensitive)",
+    )
     parser.add_argument(
         "--model",
         default=None,
@@ -86,9 +103,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--context",
+        type=str.lower,
         choices=list(VALID_CONTEXTS),
         default=None,
-        help="Context delivery mode (auto, diff, upload, github, none)",
+        help="Context delivery mode (auto, diff, upload, github, none; case-insensitive)",
+    )
+    parser.add_argument(
+        "--preset",
+        type=str.lower,
+        choices=list(VALID_PRESETS),
+        default=None,
+        help="Optional structured review protocol preset (none, audit, recheck, premortem, research)",
+    )
+    parser.add_argument(
+        "--base",
+        default=None,
+        help="Git base ref or commit range for delta diff (e.g. origin/main, abc..def, or 'auto')",
     )
     parser.add_argument("--repo", help="Override repository HTTPS URL (used with --context github)")
     parser.add_argument("--branch", help="Override Git branch name")
@@ -173,6 +203,7 @@ def _cli_overrides(args: argparse.Namespace) -> Dict[str, Any]:
         "model": args.model,
         "thinking": args.thinking,
         "context": args.context,
+        "preset": args.preset,
         "timeout": args.timeout,
         "port": args.port,
         "profile_dir": args.profile_dir,
@@ -292,6 +323,22 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     try:
         existing = store.get(session_key) or {}
+        if args.base:
+            raw_base = str(args.base).strip()
+            resolved_base = (
+                str(existing.get("last_commit") or "").strip() if raw_base.lower() == "auto" else raw_base
+            )
+            if resolved_base and resolved_base not in ("UNCOMMITTED", git_snap["commit"]):
+                git_snap = collect_git_snapshot(work_dir, diff_base=resolved_base)
+                if args.repo is not None:
+                    git_snap["repo_url"] = normalize_github_url(args.repo)
+                if args.branch:
+                    git_snap["branch"] = args.branch
+                if args.commit:
+                    git_snap["commit"] = args.commit
+                    git_snap["fingerprint"] = f"{args.commit}:{git_snap.get('diff_hash', 'manual')}"
+
+        env_conv = os.environ.get("ORBIT_CONVERSATION_ID") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
 
         if args.doctor or args.inspect_dom:
             info = ensure_reviewer_browser(cfg.port, cfg.profile_dir, auto_launch=not args.no_auto_launch)
@@ -323,8 +370,36 @@ def main(argv: Optional[List[str]] = None) -> int:
                         f"state={existing.get('last_state') or 'NEW'}, "
                         f"generating={bool(state.get('isGenerating'))}, "
                         f"responses={state.get('responseCount', 0)}, "
-                        f"composer_chars={state.get('composerLength', 0)})"
+                        f"last_actions={bool(state.get('lastResponseHasActions'))}, "
+                        f"composer_chars={state.get('composerLength', 0)}, "
+                        f"vis={state.get('documentVisibility') or '?'})"
                     )
+                    dup_tabs = count_matching_thread_tabs(
+                        cfg.port, expected_thread_url or str(state.get("href") or "")
+                    )
+                    if dup_tabs > 1:
+                        print(
+                            f"[TAB_WARNING]: Found {dup_tabs} open Chrome tabs for "
+                            f"{expected_thread_url or state.get('href')}; close duplicate background tabs "
+                            "to avoid stale state.",
+                            file=sys.stderr,
+                        )
+                    if not args.session and not env_conv and not existing:
+                        ws_root_str = str(git_snap["root"])
+                        active_convs = [
+                            k
+                            for k, v in store.list_all().items()
+                            if k.startswith("conv:")
+                            and isinstance(v, dict)
+                            and str(v.get("workspace_root") or "") == ws_root_str
+                        ]
+                        if active_convs:
+                            print(
+                                "[SESSION_NOTE]: Running without ANTIGRAVITY_CONVERSATION_ID "
+                                f"(e.g. inside an MCP subprocess); found bound workspace session(s): "
+                                f"{', '.join(active_convs[:3])}.",
+                                file=sys.stderr,
+                            )
                     tooltip = str(state.get("sendButtonTooltip") or "")
                     if browser.is_failed_upload_tooltip(tooltip):
                         print(
@@ -354,7 +429,6 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         current_round = int(existing.get("round", 0))
 
-        env_conv = os.environ.get("ORBIT_CONVERSATION_ID") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
         if args.session and env_conv:
             bound_key = f"conv:{env_conv}"
             if session_key != bound_key and store.get(bound_key):
@@ -371,6 +445,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not args.collect_only:
             message_text = _resolve_message_text(args)
             next_round = current_round + 1
+            payload_mode = str(existing.get("mode") or cfg.mode)
             prompt_text, bundle_path, security_findings, clean_diff = build_payload(
                 round_num=next_round,
                 context_mode=cfg.context,
@@ -379,6 +454,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 mention_github=not args.no_github_mention,
                 log_dir=log_dir,
                 redact=args.redact,
+                preset=cfg.preset,
+                mode=payload_mode,
             )
             if security_findings and not args.redact:
                 print(
@@ -397,12 +474,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             if args.dry_run:
                 print(
                     f"=== ORBIT DRY RUN (session={session_key}, round={next_round}, "
-                    f"mode={cfg.mode}, model={cfg.model}, thinking={cfg.thinking}) ==="
+                    f"mode={cfg.mode}, model={cfg.model}, thinking={cfg.thinking}, preset={cfg.preset}) ==="
                 )
                 if bundle_path:
                     print(f"[Attachment Bundle]: {bundle_path} ({bundle_path.stat().st_size} bytes)")
                 print(prompt_text)
                 return EXIT_OK
+
+            if next_round >= SESSION_HEALTH_ROUND_WARN:
+                print(
+                    f"[SESSION_HEALTH]: Bound thread is at round {next_round}; consider rolling over "
+                    "with a distilled handoff + --reset-session if responses slow down.",
+                    file=sys.stderr,
+                )
 
             log_dir.mkdir(parents=True, exist_ok=True)
             (log_dir / f"round-{next_round:02d}-prompt.md").write_text(prompt_text, encoding="utf-8")
@@ -421,6 +505,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         with CDPSession(ws_url, timeout=30.0) as cdp:
             cdp.call("Page.enable")
+            cdp.set_focus_emulation(True)
             pre_state = browser.wait_for_composer(
                 cdp,
                 selectors,
@@ -593,6 +678,52 @@ def main(argv: Optional[List[str]] = None) -> int:
                             f"via Import Code dialog{reason_note}; continuing with prompt text.",
                             file=sys.stderr,
                         )
+                        fb_base = str(args.base or "").strip()
+                        if not fb_base or fb_base.lower() == "auto":
+                            fb_base = str(existing.get("last_commit") or "").strip()
+                        if (
+                            git_snap["is_git"]
+                            and fb_base
+                            and fb_base not in ("UNCOMMITTED", git_snap["commit"])
+                        ):
+                            fb_range, fb_stat, fb_files, fb_patch = collect_committed_range_diff(
+                                git_snap["root"], fb_base
+                            )
+                            if fb_patch:
+                                fb_sanitized, fb_findings = scan_outbound_payload(
+                                    texts=[fb_patch],
+                                    changed_files=fb_files,
+                                    repo_root=git_snap["root"],
+                                    redact=args.redact,
+                                    diff_text_index=0,
+                                )
+                                if not fb_findings or args.redact:
+                                    fb_clean = fb_sanitized[0]
+                                    clean_diff = fb_clean
+                                    if len(fb_clean) > 5000:
+                                        log_dir.mkdir(parents=True, exist_ok=True)
+                                        fb_bundle_name = f"orbit-bundle-r{next_round:02d}.md"
+                                        bundle_path = log_dir / fb_bundle_name
+                                        bundle_path.write_text(
+                                            f"# Orbit Committed Diff Fallback ({fb_range})\n\n"
+                                            f"## Diff Stat\n```\n{fb_stat or '(no stat)'}\n```\n\n"
+                                            f"## Unified Diff\n```diff\n{fb_clean}\n```\n",
+                                            encoding="utf-8",
+                                        )
+                                        prompt_text += (
+                                            f"\n\n*(Committed diff `{fb_range}` attached as "
+                                            f"`{fb_bundle_name}` after Import Code fallback.)*\n"
+                                        )
+                                    else:
+                                        prompt_text += (
+                                            f"\n\n### Committed Diff Fallback (`{fb_range}`)\n"
+                                            f"```\n{fb_stat}\n```\n```diff\n{fb_clean}\n```\n"
+                                        )
+                                    print(
+                                        f"[GITHUB_IMPORT_FALLBACK]: Attached committed diff ({fb_range}) "
+                                        "after Import Code dialog failed.",
+                                        file=sys.stderr,
+                                    )
 
                 if bundle_path is not None:
                     uploaded = browser.upload_attachment_via_cdp(cdp, selectors, bundle_path)
@@ -639,10 +770,26 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "baseline_reply_hash": _reply_hash(baseline_last),
                         "repo": git_snap["repo_url"],
                         "branch": git_snap["branch"],
+                        "workspace_root": str(git_snap["root"]),
                         "last_commit": git_snap["commit"],
                         "last_fingerprint": git_snap["fingerprint"],
                     },
                 )
+
+            saved_after = store.get(session_key) or {}
+            poll_thread_url = str(
+                saved_after.get("thread_url") or expected_thread_url or pre_state.get("href") or ""
+            )
+            saved_tid_for_reconnect = str(target.get("id") or "")
+
+            def _reconnect_cdp() -> Optional[CDPSession]:
+                new_ws = find_bound_tab_ws_url(cfg.port, saved_tid_for_reconnect, poll_thread_url)
+                if not new_ws:
+                    return None
+                try:
+                    return CDPSession(new_ws, timeout=30.0)
+                except CDPError:
+                    return None
 
             reply_text, final_href, approval_kw, err_banner = browser.poll_for_response(
                 cdp,
@@ -651,6 +798,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 baseline_last_text=baseline_last,
                 mode=effective_mode,
                 timeout_sec=cfg.timeout,
+                reconnect_fn=_reconnect_cdp,
             )
 
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -688,26 +836,29 @@ def main(argv: Optional[List[str]] = None) -> int:
             return EXIT_ERROR
 
         active_model = str(pre_state.get("activeModel") or existing.get("last_model") or "")
-        record = store.upsert(
-            session_key,
-            {
-                "mode": effective_mode,
-                "thinking": applied_thinking,
-                "tab_id": target.get("id"),
-                "thread_url": effective_thread_url,
-                "round": next_round,
-                "last_state": "OK",
-                "last_model": active_model,
-                "last_reply_hash": _reply_hash(reply_text),
-                "last_commit": git_snap["commit"],
-                "last_fingerprint": git_snap["fingerprint"],
-            },
-        )
+        verdict = extract_verdict(reply_text)
+        upsert_payload: Dict[str, Any] = {
+            "mode": effective_mode,
+            "thinking": applied_thinking,
+            "tab_id": target.get("id"),
+            "thread_url": effective_thread_url,
+            "round": next_round,
+            "last_state": "OK",
+            "last_model": active_model,
+            "last_reply_hash": _reply_hash(reply_text),
+            "workspace_root": str(git_snap["root"]),
+            "last_commit": git_snap["commit"],
+            "last_fingerprint": git_snap["fingerprint"],
+        }
+        if verdict:
+            upsert_payload["last_verdict"] = verdict
+        record = store.upsert(session_key, upsert_payload)
 
         print(reply_text)
+        verdict_part = f" verdict={verdict}" if verdict else ""
         print(
             f"\n<!-- orbit: session={session_key} round={record['round']} mode={effective_mode} "
-            f"model={active_model or 'unknown'} thread={effective_thread_url} -->"
+            f"model={active_model or 'unknown'}{verdict_part} thread={effective_thread_url} -->"
         )
         return EXIT_OK
 
