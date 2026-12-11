@@ -1671,9 +1671,9 @@ def poll_for_response(
     last_state: Dict[str, Any] = {}
     deadline = time.monotonic() + timeout_sec
 
-    time.sleep(min(1.5, poll_interval * 2))
+    time.sleep(min(1.5, poll_interval * 2, max(0.0, timeout_sec * 0.25)))
 
-    while time.monotonic() < deadline:
+    while True:
         state = inspect_page_state(cdp, selectors)
         last_state = state
         current_href = str(state.get("href") or current_href)
@@ -1713,6 +1713,8 @@ def poll_for_response(
                 last_candidate = latest
             stable_ticks = 0
 
+        if time.monotonic() >= deadline:
+            break
         time.sleep(poll_interval)
 
     still_gen = bool(last_state.get("isGenerating"))

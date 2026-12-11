@@ -1712,7 +1712,7 @@ assert(!matchesExactApprovalKw("Allow once", "Allow"), "Allow once must not matc
                 baseline_count=1,
                 baseline_last_text="Initial Neon reply.",
                 mode="task",
-                timeout_sec=0.05,
+                timeout_sec=0.2,
                 poll_interval=0.02,
             )
         self.assertIn("is_generating=True", str(ctx.exception))
