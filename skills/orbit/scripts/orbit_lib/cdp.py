@@ -40,9 +40,14 @@ class WebSocketConnection:
         if parsed.query:
             path = f"{path}?{parsed.query}"
 
-        self._sock = socket.create_connection((host, port), timeout=timeout)
-        self._buffer = bytearray()
-        self._handshake(host, port, path)
+        try:
+            self._sock = socket.create_connection((host, port), timeout=timeout)
+            self._buffer = bytearray()
+            self._handshake(host, port, path)
+        except CDPError:
+            raise
+        except OSError as exc:
+            raise CDPError(f"Failed to connect to CDP WebSocket {ws_url}: {exc}") from exc
 
     def _handshake(self, host: str, port: int, path: str) -> None:
         key = base64.b64encode(os.urandom(16)).decode("ascii")
@@ -77,7 +82,12 @@ class WebSocketConnection:
 
     def _read_exact(self, n: int) -> bytes:
         while len(self._buffer) < n:
-            chunk = self._sock.recv(max(4096, n - len(self._buffer)))
+            try:
+                chunk = self._sock.recv(max(4096, n - len(self._buffer)))
+            except socket.timeout:
+                raise
+            except OSError as exc:
+                raise CDPError(f"WebSocket read failed: {exc}") from exc
             if not chunk:
                 raise CDPError("WebSocket connection closed unexpectedly")
             self._buffer.extend(chunk)
@@ -109,14 +119,20 @@ class WebSocketConnection:
             header.extend(struct.pack("!Q", length))
         header.extend(mask_key)
         masked = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
-        self._sock.sendall(bytes(header) + masked)
+        try:
+            self._sock.sendall(bytes(header) + masked)
+        except OSError as exc:
+            raise CDPError(f"WebSocket send failed: {exc}") from exc
 
     def _send_control(self, opcode: int, payload: bytes = b"") -> None:
         mask_key = os.urandom(4)
         header = bytearray([0x80 | (opcode & 0x0F), 0x80 | min(len(payload), 125)])
         header.extend(mask_key)
         masked = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload[:125]))
-        self._sock.sendall(bytes(header) + masked)
+        try:
+            self._sock.sendall(bytes(header) + masked)
+        except OSError as exc:
+            raise CDPError(f"WebSocket control frame send failed: {exc}") from exc
 
     def recv_text(self) -> str:
         """Read next complete text frame, transparently replying to Ping frames."""
@@ -179,7 +195,10 @@ class CDPSession:
         self._ws.send_text(json.dumps(message))
 
         while True:
-            raw = self._ws.recv_text()
+            try:
+                raw = self._ws.recv_text()
+            except socket.timeout as exc:
+                raise CDPError(f"CDP {method} timed out waiting for browser response") from exc
             data = json.loads(raw)
             if not isinstance(data, dict):
                 continue

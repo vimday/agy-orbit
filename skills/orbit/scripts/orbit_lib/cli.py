@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import json
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -95,16 +96,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-m",
         "--message",
+        "--prompt",
         "--summary",
         dest="message",
-        help="Message text to send to Gemini Web (reads stdin if omitted)",
+        help="Message/prompt text to send to Gemini Web (reads stdin if omitted)",
     )
     parser.add_argument(
         "--message-file",
+        "--prompt-file",
         "--summary-file",
         dest="message_file",
         type=Path,
-        help="Read outgoing message text from file",
+        help="Read outgoing message/prompt text from file",
     )
     parser.add_argument(
         "--redact",
@@ -221,6 +224,30 @@ def _reply_hash(text: str) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
+def _archive_session_logs(log_dir: Path) -> Optional[Path]:
+    """Move prior round prompts/replies/bundles into an archive subdirectory on reset."""
+    if not log_dir.is_dir():
+        return None
+    stale_files = [
+        p
+        for p in sorted(log_dir.iterdir())
+        if p.is_file() and (p.name.startswith("round-") or p.name.startswith("orbit-bundle-"))
+    ]
+    if not stale_files:
+        return None
+
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    archive_dir = log_dir / f"archive-{stamp}"
+    suffix = 2
+    while archive_dir.exists():
+        archive_dir = log_dir / f"archive-{stamp}-{suffix}"
+        suffix += 1
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    for item in stale_files:
+        shutil.move(str(item), str(archive_dir / item.name))
+    return archive_dir
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     """Execute Orbit CLI command and return exit code (0=ok, 2=error, 15=secret blocked)."""
     ensure_utf8_stdio()
@@ -257,7 +284,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.reset_session:
         removed = store.delete(session_key)
-        print(f"Session '{session_key}' reset (existed={removed}).")
+        archived_dir = _archive_session_logs(log_dir) if (removed or log_dir.is_dir()) else None
+        arch_note = f" Archived prior logs to {archived_dir}." if archived_dir else ""
+        print(f"Session '{session_key}' reset (existed={removed}).{arch_note}")
         if not (args.message or args.message_file):
             return EXIT_OK
 
@@ -274,45 +303,53 @@ def main(argv: Optional[List[str]] = None) -> int:
                 raise CDPError("No webSocketDebuggerUrl on target page")
             with CDPSession(ws_url) as cdp:
                 cdp.call("Page.enable")
+                if args.doctor:
+                    state = browser.wait_for_composer(
+                        cdp,
+                        selectors,
+                        timeout=20.0,
+                        expected_url=expected_thread_url or GEMINI_APP_URL,
+                    )
+                    active_model = str(state.get("activeModel") or "unknown")
+                    print(
+                        f"[1/2] Connected to {info.get('Browser', 'Chromium')} "
+                        f"on 127.0.0.1:{cfg.port} (proxy bypassed)"
+                    )
+                    print(
+                        f"[2/2] Composer ready at {state.get('href')} "
+                        f"(signed in: OK, active_model={active_model}, "
+                        f"configured={{mode={cfg.mode}, model={cfg.model}, thinking={cfg.thinking}}}, "
+                        f"round={existing.get('round', 0)}, "
+                        f"state={existing.get('last_state') or 'NEW'}, "
+                        f"generating={bool(state.get('isGenerating'))}, "
+                        f"responses={state.get('responseCount', 0)}, "
+                        f"composer_chars={state.get('composerLength', 0)})"
+                    )
+                    tooltip = str(state.get("sendButtonTooltip") or "")
+                    if browser.is_failed_upload_tooltip(tooltip):
+                        print(
+                            f"[UPLOAD_WARNING]: Send button on active tab is disabled ({tooltip}).",
+                            file=sys.stderr,
+                        )
+                    if cfg.expect_model:
+                        expected_m = cfg.expect_model
+                    elif not existing and cfg.model.lower() not in ("auto", "default", "none"):
+                        expected_m = cfg.model
+                    else:
+                        expected_m = ""
+                    if (
+                        expected_m
+                        and active_model != "unknown"
+                        and expected_m.lower() not in active_model.lower()
+                    ):
+                        print(
+                            f"[MODEL_WARNING]: Active Gemini web model '{active_model}' "
+                            f"does not match configured target '{expected_m}'.",
+                            file=sys.stderr,
+                        )
                 if args.inspect_dom:
                     diag = browser.inspect_dom_diagnostics(cdp, selectors)
                     print(json.dumps(diag, indent=2, ensure_ascii=False))
-                    return EXIT_OK
-                state = browser.wait_for_composer(
-                    cdp,
-                    selectors,
-                    timeout=20.0,
-                    expected_url=expected_thread_url or GEMINI_APP_URL,
-                )
-                active_model = str(state.get("activeModel") or "unknown")
-                print(
-                    f"[1/2] Connected to {info.get('Browser', 'Chromium')} "
-                    f"on 127.0.0.1:{cfg.port} (proxy bypassed)"
-                )
-                print(
-                    f"[2/2] Composer ready at {state.get('href')} "
-                    f"(signed in: OK, active_model={active_model}, "
-                    f"configured={{mode={cfg.mode}, model={cfg.model}, thinking={cfg.thinking}}})"
-                )
-                tooltip = str(state.get("sendButtonTooltip") or "")
-                if browser.is_failed_upload_tooltip(tooltip):
-                    print(
-                        f"[UPLOAD_WARNING]: Send button on active tab is disabled ({tooltip}).",
-                        file=sys.stderr,
-                    )
-                expected_m = cfg.expect_model or (
-                    cfg.model if cfg.model.lower() not in ("auto", "default", "none") else ""
-                )
-                if (
-                    expected_m
-                    and active_model != "unknown"
-                    and expected_m.lower() not in active_model.lower()
-                ):
-                    print(
-                        f"[MODEL_WARNING]: Active Gemini web model '{active_model}' "
-                        f"does not match configured target '{expected_m}'.",
-                        file=sys.stderr,
-                    )
             return EXIT_OK
 
         current_round = int(existing.get("round", 0))
@@ -537,20 +574,23 @@ def main(argv: Optional[List[str]] = None) -> int:
 
                 preserve_existing = False
                 if cfg.context == "github" and git_snap["repo_url"]:
+                    import_reasons: List[str] = []
                     repo_imported = browser.import_github_repo_via_cdp(
                         cdp,
                         selectors,
                         git_snap["repo_url"],
                         branch=git_snap["branch"],
+                        reason_out=import_reasons,
                     )
                     if repo_imported:
                         preserve_existing = True
                         if prompt_text.startswith("@GitHub "):
                             prompt_text = prompt_text[len("@GitHub ") :]
                     else:
+                        reason_note = f" (reason={import_reasons[-1]})" if import_reasons else ""
                         print(
                             f"[GITHUB_IMPORT_WARNING]: Could not attach GitHub repo '{git_snap['repo_url']}' "
-                            "via Import Code dialog; continuing with prompt text.",
+                            f"via Import Code dialog{reason_note}; continuing with prompt text.",
                             file=sys.stderr,
                         )
 

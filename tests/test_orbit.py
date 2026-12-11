@@ -88,6 +88,7 @@ class MockCDPServer:
         self.send_button_disabled: bool = False
         self.send_button_tooltip: str = ""
         self.send_clicks_ignored: bool = False
+        self.page_hint: str = ""
         self.file_input_nodes: Optional[List[Dict[str, Any]]] = None
         self.inspected_tab_ids: List[str] = []
 
@@ -387,6 +388,7 @@ class MockCDPServer:
                     "approvalPrompt": None,
                     "errorBanner": None,
                     "chromeError": self.chrome_error_text,
+                    "pageHint": self.page_hint,
                 }
             btn_state = "disabled" if self.send_button_disabled else "ready"
             if self.send_ready_after > 0 and self._send_polls < self.send_ready_after:
@@ -397,7 +399,7 @@ class MockCDPServer:
                 "hasComposer": True,
                 "composerLength": len("".join(cur_buf).strip()),
                 "isGenerating": bool(tab.get("_is_generating", False)),
-                "hasStopButton": bool(tab.get("_is_generating", False)),
+                "hasStopButton": bool(tab.get("_has_stop_button", tab.get("_is_generating", False))),
                 "hasProgress": False,
                 "responseCount": len(resps),
                 "lastResponse": resps[-1] if resps else "",
@@ -409,6 +411,7 @@ class MockCDPServer:
                 "approvalPrompt": self.approval_keyword,
                 "errorBanner": self.error_banner,
                 "chromeError": "",
+                "pageHint": self.page_hint,
             }
         if "orbitClearUploads" in expr:
             if self.clear_uploads_clears_error:
@@ -544,10 +547,36 @@ class OrbitTests(unittest.TestCase):
         self.server = MockCDPServer()
         self.tmpdir = tempfile.TemporaryDirectory()
         self.data_dir = Path(self.tmpdir.name) / "orbit-data"
-        self.orig_env = {k: os.environ.get(k) for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")}
+        self.orig_env = {
+            k: os.environ.get(k)
+            for k in (
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "XDG_CONFIG_HOME",
+                "ORBIT_MODE",
+                "ORBIT_MODEL",
+                "ORBIT_THINKING",
+                "ORBIT_CONTEXT",
+                "ORBIT_TIMEOUT",
+                "ORBIT_EXPECT_MODEL",
+                "ORBIT_CDP_PORT",
+            )
+        }
         os.environ["HTTP_PROXY"] = "http://127.0.0.1:1"
         os.environ["HTTPS_PROXY"] = "http://127.0.0.1:1"
         os.environ["ALL_PROXY"] = "socks5://127.0.0.1:1"
+        os.environ["XDG_CONFIG_HOME"] = str(Path(self.tmpdir.name) / "xdg-cfg")
+        for key in (
+            "ORBIT_MODE",
+            "ORBIT_MODEL",
+            "ORBIT_THINKING",
+            "ORBIT_CONTEXT",
+            "ORBIT_TIMEOUT",
+            "ORBIT_EXPECT_MODEL",
+            "ORBIT_CDP_PORT",
+        ):
+            os.environ.pop(key, None)
 
         self._orig_poll = orbit_browser.poll_for_response
         self._orig_submit = orbit_browser.submit_prompt
@@ -1275,8 +1304,22 @@ class OrbitTests(unittest.TestCase):
 
         node_bin = shutil.which("node")
         if node_bin:
+            subprocess.run(
+                [node_bin, "-e", f"new Function({json.dumps(js_code)})"], check=True, capture_output=True
+            )
+            diag_js: List[str] = []
+
+            class _DiagCDP:
+                def eval_js(self, expr: str) -> Any:
+                    diag_js.append(expr)
+                    return {}
+
+            orbit_browser.inspect_dom_diagnostics(_DiagCDP(), orbit.load_selectors())  # type: ignore[arg-type]
+            subprocess.run(
+                [node_bin, "-e", f"new Function({json.dumps(diag_js[0])})"], check=True, capture_output=True
+            )
             match = re.search(
-                r"const escapeRe = .*?const matchesApprovalKw = .*?\n      \};",
+                r"const escapeRe = .*?const matchesExactApprovalKw = .*?\n      \};",
                 js_code,
                 re.DOTALL,
             )
@@ -1292,9 +1335,16 @@ assert(matchesApprovalKw("Approve", "Approve"), "exact Approve should match");
 assert(matchesApprovalKw("Allow once", "Allow once"), "exact Allow once should match");
 assert(matchesApprovalKw("允许一次", "允许一次"), "CJK CTA should match");
 assert(!matchesApprovalKw("这是一段很长很长的包含允许一次的说明文字在正文里面出现了超过二十四个字符", "允许一次"), "long prose should not match CJK CTA");
+assert(matchesExactApprovalKw("Allow", "Allow"), "exact Allow button should match");
+assert(matchesExactApprovalKw("允许", "允许"), "exact CJK Allow button should match");
+assert(!matchesExactApprovalKw("Don't allow", "Allow"), "Don't allow must not match Allow");
+assert(!matchesExactApprovalKw("Allowed execution", "Allow"), "Allowed execution must not match Allow");
+assert(!matchesExactApprovalKw("Allow once", "Allow"), "Allow once must not match exact Allow helper");
 """
             )
             subprocess.run([node_bin, "-e", probe_js], check=True, capture_output=True, text=True)
+        self.assertIn("input-area-v2, .input-area-container, .attachment-preview-wrapper", js_code)
+        self.assertIn("bard-sidenav, side-navigation-content", js_code)
 
     def test_existing_thread_preserves_human_model_switch_and_apply_settings_override(self) -> None:
         ws = Path(self.tmpdir.name) / "takeover-ws"
@@ -1574,10 +1624,192 @@ assert(!matchesApprovalKw("这是一段很长很长的包含允许一次的说�
         self.assertIn(str(rec2["thread_url"]), doc_out.getvalue())
         self.assertIn("[UPLOAD_WARNING]", doc_err.getvalue())
 
+    def test_upload_spinner_does_not_falsely_confirm_submit_and_poll_aborts_on_failed_upload(self) -> None:
+        ws = Path(self.tmpdir.name) / "spinner-guard-ws"
+        ws.mkdir()
+        self.server.reply_queue.append("Initial bound reply.")
+        rc1 = orbit.main([*self._base_args("conv:spinner"), "--cwd", str(ws), "-m", "Bind tab"])
+        self.assertEqual(rc1, orbit.EXIT_OK)
+
+        rec1 = orbit.LockedJsonStore(self.data_dir / "sessions.json").get("conv:spinner")
+        assert rec1 is not None
+        tab_id = str(rec1["tab_id"])
+        self.server.tabs[tab_id]["_is_generating"] = True
+        self.server.tabs[tab_id]["_has_stop_button"] = False
+        self.server.send_clicks_ignored = True
+
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc2 = orbit.main(
+                [
+                    *self._base_args("conv:spinner"),
+                    "--cwd",
+                    str(ws),
+                    "-m",
+                    "This long message must not be treated as submitted while upload spinner runs.",
+                ]
+            )
+        self.assertEqual(rc2, orbit.EXIT_ERROR)
+        self.assertIn("could not be verified", err_buf.getvalue())
+        rec2 = orbit.LockedJsonStore(self.data_dir / "sessions.json").get("conv:spinner")
+        assert rec2 is not None
+        self.assertEqual(rec2["round"], 1)
+
+        self.server.tabs[tab_id]["_is_generating"] = False
+        self.server.send_button_disabled = True
+        self.server.send_button_tooltip = "请先移除上传失败的内容再提交"
+        ws_url = str(self.server.tabs[tab_id]["webSocketDebuggerUrl"])
+        with orbit.CDPSession(ws_url, timeout=5.0) as cdp, self.assertRaises(orbit.CDPError) as ctx:
+            orbit_browser.poll_for_response(
+                cdp,
+                orbit.load_selectors(),
+                baseline_count=1,
+                baseline_last_text="Initial bound reply.",
+                mode="task",
+                timeout_sec=30.0,
+                poll_interval=0.02,
+            )
+        self.assertIn("upload failed before generation started", str(ctx.exception))
+
+    def test_poll_timeout_reports_generating_hint_and_doctor_respects_bound_model(self) -> None:
+        ws = Path(self.tmpdir.name) / "doc-bound-ws"
+        ws.mkdir()
+        self.server.reply_queue.append("Initial Neon reply.")
+        rc1 = orbit.main([*self._base_args("conv:bound-doc"), "--cwd", str(ws), "-m", "Init bound"])
+        self.assertEqual(rc1, orbit.EXIT_OK)
+
+        rec = orbit.LockedJsonStore(self.data_dir / "sessions.json").get("conv:bound-doc")
+        assert rec is not None
+        tab_id = str(rec["tab_id"])
+        self.server.active_model = "Carbon"
+        self.server.tabs[tab_id]["_is_generating"] = True
+
+        doc_out = io.StringIO()
+        doc_err = io.StringIO()
+        with contextlib.redirect_stdout(doc_out), contextlib.redirect_stderr(doc_err):
+            rc_doc = orbit.main(
+                [*self._base_args("conv:bound-doc"), "--cwd", str(ws), "--doctor", "--inspect-dom"]
+            )
+        self.assertEqual(rc_doc, orbit.EXIT_OK)
+        self.assertIn("Composer ready", doc_out.getvalue())
+        self.assertIn('"composerProbes"', doc_out.getvalue())
+        self.assertIn("generating=True", doc_out.getvalue())
+        self.assertNotIn("[MODEL_WARNING]", doc_err.getvalue())
+
+        exp_err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(exp_err):
+            rc_exp = orbit.main(
+                [*self._base_args("conv:bound-doc"), "--cwd", str(ws), "--doctor", "--expect-model", "Neon"]
+            )
+        self.assertEqual(rc_exp, orbit.EXIT_OK)
+        self.assertIn("[MODEL_WARNING]", exp_err.getvalue())
+
+        ws_url = str(self.server.tabs[tab_id]["webSocketDebuggerUrl"])
+        with orbit.CDPSession(ws_url, timeout=5.0) as cdp, self.assertRaises(orbit.CDPError) as ctx:
+            orbit_browser.poll_for_response(
+                cdp,
+                orbit.load_selectors(),
+                baseline_count=1,
+                baseline_last_text="Initial Neon reply.",
+                mode="task",
+                timeout_sec=0.05,
+                poll_interval=0.02,
+            )
+        self.assertIn("is_generating=True", str(ctx.exception))
+        self.assertIn("--collect-only", str(ctx.exception))
+
+    def test_reset_session_archives_prior_logs_and_prompt_alias_works(self) -> None:
+        ws = Path(self.tmpdir.name) / "archive-ws"
+        ws.mkdir()
+        self.server.reply_queue.extend(["Reply 1.", "Reply 2."])
+        rc1 = orbit.main([*self._base_args("conv:archive"), "--cwd", str(ws), "--prompt", "Alias prompt 1"])
+        self.assertEqual(rc1, orbit.EXIT_OK)
+        self.assertIn("Alias prompt 1", self.server.submitted_chunks[-1])
+
+        log_dir = self.data_dir / "logs" / "conv_archive"
+        self.assertTrue((log_dir / "round-01-prompt.md").is_file())
+
+        reset_out = io.StringIO()
+        with contextlib.redirect_stdout(reset_out):
+            rc_reset = orbit.main([*self._base_args("conv:archive"), "--cwd", str(ws), "--reset-session"])
+        self.assertEqual(rc_reset, orbit.EXIT_OK)
+        self.assertIn("Archived prior logs", reset_out.getvalue())
+        self.assertFalse((log_dir / "round-01-prompt.md").exists())
+        archives = list(log_dir.glob("archive-*"))
+        self.assertEqual(len(archives), 1)
+        self.assertTrue((archives[0] / "round-01-prompt.md").is_file())
+
+    def test_websocket_socket_error_converts_to_cdp_error_and_github_import_reason(self) -> None:
+        ws = Path(self.tmpdir.name) / "gh-reason-ws"
+        ws.mkdir()
+        self.server.github_import_enabled = False
+        self.server.reply_queue.append("Fallback with reason OK.")
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc = orbit.main(
+                [
+                    *self._base_args("conv:gh-reason"),
+                    "--cwd",
+                    str(ws),
+                    "--context",
+                    "github",
+                    "--repo",
+                    "https://github.com/vimday/agy-orbit",
+                    "--branch",
+                    "main",
+                    "--prompt",
+                    "Verify import reason",
+                ]
+            )
+        self.assertEqual(rc, orbit.EXIT_OK)
+        self.assertIn("[GITHUB_IMPORT_WARNING]", err_buf.getvalue())
+        self.assertIn("reason=", err_buf.getvalue())
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+
+        def _silent_ws_peer() -> None:
+            conn, _ = srv.accept()
+            try:
+                req = b""
+                while b"\r\n\r\n" not in req:
+                    req += conn.recv(4096)
+                m = re.search(rb"Sec-WebSocket-Key:\s*(\S+)", req, re.IGNORECASE)
+                assert m is not None
+                accept = base64.b64encode(
+                    hashlib.sha1(m.group(1) + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest()
+                ).decode("ascii")
+                conn.sendall(
+                    (
+                        "HTTP/1.1 101 Switching Protocols\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                    ).encode("ascii")
+                )
+                self._orig_sleep(0.25)
+            finally:
+                conn.close()
+
+        t = threading.Thread(target=_silent_ws_peer, daemon=True)
+        t.start()
+        try:
+            with (
+                orbit.CDPSession(f"ws://127.0.0.1:{port}/devtools/page/silent", timeout=0.05) as cdp,
+                self.assertRaises(orbit.CDPError) as ctx,
+            ):
+                cdp.call("Page.enable")
+            self.assertIn("timed out", str(ctx.exception))
+        finally:
+            t.join(timeout=2.0)
+            srv.close()
+
     def test_plugin_manifest_and_skill_md_strict_compliance(self) -> None:
         manifest = json.loads(PLUGIN_JSON.read_text(encoding="utf-8"))
         self.assertEqual(manifest["name"], "orbit")
-        self.assertEqual(manifest["version"], "2.2.1")
+        self.assertEqual(manifest["version"], "2.3.0")
         self.assertFalse(manifest["name"].startswith(("antigravity", "gemini", "claude", "cursor")))
         self.assertFalse(
             manifest["displayName"].lower().startswith(("antigravity", "gemini", "claude", "cursor"))

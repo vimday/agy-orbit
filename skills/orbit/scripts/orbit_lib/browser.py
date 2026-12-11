@@ -10,7 +10,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .cdp import CDPError, CDPSession, extract_thread_id
-from .constants import FAILED_UPLOAD_KEYWORDS, GEMINI_APP_URL, THINKING_LEVEL_ALIASES
+from .constants import (
+    EXACT_APPROVAL_KEYWORDS,
+    FAILED_UPLOAD_KEYWORDS,
+    GEMINI_APP_URL,
+    THINKING_LEVEL_ALIASES,
+)
 
 
 def inspect_page_state(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[str, Any]:
@@ -22,9 +27,10 @@ def inspect_page_state(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[str, 
         const r = el.getBoundingClientRect();
         return r.width > 0 && r.height > 0;
       }};
-      const pickVisible = (sels) => {{
+      const pickVisible = (sels, excludeContainerSel = "") => {{
         for (const sel of sels) {{
           for (const n of document.querySelectorAll(sel)) {{
+            if (excludeContainerSel && n.closest(excludeContainerSel)) continue;
             if (isVisible(n)) return n;
           }}
         }}
@@ -133,8 +139,11 @@ def inspect_page_state(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[str, 
         /Sign in to continue|登录以继续|ログインして続行/.test(bodyText.slice(0, 1500));
 
       const composer = pickVisible(cfg.composer);
-      const stopBtn = pickVisible(cfg.stop_button);
-      const progressNode = pickVisible(cfg.progress_indicators);
+      const stopBtn = pickVisible(cfg.stop_button, 'bard-sidenav, side-navigation-content, [role="navigation"], nav, aside');
+      const progressNode = pickVisible(
+        cfg.progress_indicators,
+        'input-area-v2, .input-area-container, .attachment-preview-wrapper, bard-sidenav, side-navigation-content, [role="navigation"], nav, aside'
+      );
       let activeModel = "";
       for (const sel of (cfg.model_selector || [])) {{
         for (const el of document.querySelectorAll(sel)) {{
@@ -172,6 +181,13 @@ def inspect_page_state(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[str, 
         }}
         return t.length <= 24 && lowT.includes(lowK);
       }};
+      const exactApprovalKws = {json.dumps(list(EXACT_APPROVAL_KEYWORDS))};
+      const matchesExactApprovalKw = (text, kw) => {{
+        const t = (text || "").trim().replace(/\\s+/g, " ").toLowerCase();
+        const k = (kw || "").trim().toLowerCase();
+        if (!t || !k) return false;
+        return t === k;
+      }};
       const excludedSel = [
         'bard-sidenav',
         'side-navigation-content',
@@ -181,6 +197,8 @@ def inspect_page_state(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[str, 
         'user-query',
         '[data-message-author-role="user"]',
         'message-content',
+        'input-area-v2',
+        '.input-area-container',
         '.thinking-header',
         '.spark-thinking-container',
         ...cfg.thought_containers
@@ -206,6 +224,15 @@ def inspect_page_state(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[str, 
           if (matchesApprovalKw(txt, kw) || matchesApprovalKw(aria, kw)) {{
             approvalPrompt = kw;
             break;
+          }}
+        }}
+        if (!approvalPrompt) {{
+          const exactLabel = txt || aria;
+          for (const kw of exactApprovalKws) {{
+            if (matchesExactApprovalKw(exactLabel, kw)) {{
+              approvalPrompt = kw;
+              break;
+            }}
           }}
         }}
         if (approvalPrompt) break;
@@ -269,6 +296,25 @@ def inspect_page_state(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[str, 
         chromeError = rawErr.slice(0, 160);
       }}
 
+      let pageHint = "";
+      if (!composer) {{
+        const mainRoot = document.querySelector("main, chat-window") || document.body;
+        const visParts = [];
+        if (mainRoot) {{
+          for (const el of mainRoot.querySelectorAll("h1, h2, p, span, [role='alert'], .message-text")) {{
+            if (el.closest('bard-sidenav, side-navigation-content, [role="navigation"], nav, aside')) continue;
+            if (!isVisible(el)) continue;
+            const t = (el.innerText || "").trim().replace(/\\s+/g, " ");
+            if (t) {{
+              visParts.push(t);
+              if (visParts.join(" | ").length >= 100) break;
+            }}
+          }}
+        }}
+        const snippet = visParts.join(" | ").slice(0, 100);
+        pageHint = `title=${{JSON.stringify((document.title || "").slice(0, 60))}}, readyState=${{document.readyState}}${{snippet ? ", text=" + JSON.stringify(snippet) : ""}}`;
+      }}
+
       return {{
         href,
         signedOut,
@@ -286,7 +332,8 @@ def inspect_page_state(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[str, 
         sendButtonTooltip,
         approvalPrompt,
         errorBanner,
-        chromeError
+        chromeError,
+        pageHint
       }};
     }})()
     """
@@ -310,9 +357,10 @@ def inspect_dom_diagnostics(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[
         totalMatches: document.querySelectorAll(sel).length,
         visibleMatches: Array.from(document.querySelectorAll(sel)).filter(isVis).length
       }}));
-      const pickVis = (sels) => {{
+      const pickVis = (sels, excludeContainerSel = "") => {{
         for (const sel of sels) {{
           for (const el of document.querySelectorAll(sel)) {{
+            if (excludeContainerSel && el.closest(excludeContainerSel)) continue;
             if (isVis(el)) return el;
           }}
         }}
@@ -388,7 +436,10 @@ def inspect_dom_diagnostics(cdp: CDPSession, selectors: Dict[str, Any]) -> Dict[
         sendButtonTooltip,
         userQueryCount: document.querySelectorAll('user-query, [data-message-author-role="user"]').length,
         responseCount: document.querySelectorAll('model-response, [data-message-author-role="model"]').length,
-        isGenerating: Boolean(pickVis(cfg.stop_button || []) || pickVis(cfg.progress_indicators || [])),
+        isGenerating: Boolean(
+          pickVis(cfg.stop_button || [], 'bard-sidenav, side-navigation-content, [role="navigation"], nav, aside') ||
+          pickVis(cfg.progress_indicators || [], 'input-area-v2, .input-area-container, .attachment-preview-wrapper, bard-sidenav, side-navigation-content, [role="navigation"], nav, aside')
+        ),
         documentVisibility: document.visibilityState || "",
         fileInputCount: fileInputs,
         visibleButtonsSample: visibleButtons
@@ -495,13 +546,15 @@ def wait_for_composer(
     else:
         final_href = str(last_state.get("href") or target_url)
         chrome_err = str(last_state.get("chromeError") or "")
+        page_hint = str(last_state.get("pageHint") or "")
         if nav_retries > 0 or chrome_err:
             detail = f" ({chrome_err})" if chrome_err else ""
             raise CDPError(
                 f"Timed out waiting for Gemini composer at {final_href} after {nav_retries} reload "
                 f"retries{detail}. Check Chrome network/proxy access to {target_url}."
             )
-        raise CDPError(f"Timed out waiting for Gemini composer at {final_href}")
+        hint_detail = f" ({page_hint})" if page_hint else ""
+        raise CDPError(f"Timed out waiting for Gemini composer at {final_href}{hint_detail}")
 
     if not last_state.get("activeModel") and toolbar_wait > 0:
         tb_deadline = min(deadline, time.monotonic() + toolbar_wait)
@@ -869,12 +922,19 @@ def import_github_repo_via_cdp(
     selectors: Dict[str, Any],
     repo_url: str,
     branch: str = "",
-    timeout: float = 25.0,
+    timeout: float = 45.0,
+    reason_out: Optional[List[str]] = None,
 ) -> bool:
     """Attach a GitHub repository/branch via Gemini Web's Import Code dialog."""
+
+    def _fail(reason: str) -> bool:
+        if reason_out is not None:
+            reason_out.append(reason)
+        return False
+
     clean_url = repo_url.strip().rstrip("/")
     if not clean_url:
-        return False
+        return _fail("empty_repo_url")
     clean_branch = branch.strip()
     target_url = (
         f"{clean_url}/tree/{clean_branch}"
@@ -887,17 +947,23 @@ def import_github_repo_via_cdp(
 
     open_upload_js = f"""
     (() => {{
+      const candidates = [];
       for (const sel of {json.dumps(selectors.get("upload_menu_triggers", []))}) {{
         for (const btn of document.querySelectorAll(sel)) {{
           const r = btn.getBoundingClientRect();
-          if (r.width > 0 && r.height > 0) {{ btn.click(); return true; }}
+          if (r.width <= 0 || r.height <= 0) continue;
+          const isListItem = btn.classList.contains("mat-mdc-list-item");
+          candidates.push({{ btn, rank: isListItem ? 1 : 0 }});
         }}
       }}
-      return false;
+      if (candidates.length === 0) return false;
+      candidates.sort((a, b) => a.rank - b.rank);
+      candidates[0].btn.click();
+      return true;
     }})()
     """
     if not cdp.eval_js(open_upload_js):
-        return False
+        return _fail("upload_trigger_not_found")
 
     time.sleep(0.45)
     menu_items = selectors.get("thinking_menu_items", selectors.get("model_menu_items", []))
@@ -907,13 +973,13 @@ def import_github_repo_via_cdp(
     if not _click_dropdown_item(cdp, menu_items, import_kws):
         if not _click_dropdown_item(cdp, menu_items, more_kws):
             _dismiss_overlay(cdp)
-            return False
+            return _fail("more_upload_options_not_found")
         time.sleep(0.5)
         if not _click_dropdown_item(cdp, menu_items, import_kws, last_pane_only=True):
             _dismiss_overlay(cdp)
             time.sleep(0.15)
             _dismiss_overlay(cdp)
-            return False
+            return _fail("import_code_item_not_found")
 
     set_input_js = f"""
     (() => {{
@@ -951,11 +1017,10 @@ def import_github_repo_via_cdp(
 
     if not input_status:
         _close_import_dialog(cdp, selectors)
-        return False
+        return _fail("import_dialog_input_not_found")
 
     if input_status == "focused":
         cdp.call("Input.insertText", {"text": target_url})
-    time.sleep(0.5)
 
     confirm_kws = selectors.get("import_confirm_keywords", ["导入", "Import"])
     confirm_js = f"""
@@ -963,7 +1028,7 @@ def import_github_repo_via_cdp(
       const kws = {json.dumps([k.lower() for k in confirm_kws])};
       const btns = Array.from(document.querySelectorAll('.cdk-overlay-pane button, [role="dialog"] button, mat-dialog-container button'));
       for (const b of btns) {{
-        if (b.disabled) continue;
+        if (b.disabled || b.getAttribute("aria-disabled") === "true") continue;
         const r = b.getBoundingClientRect();
         if (r.width <= 0 || r.height <= 0) continue;
         const t = (b.innerText || "").trim().toLowerCase();
@@ -972,9 +1037,18 @@ def import_github_repo_via_cdp(
       return false;
     }})()
     """
-    if not cdp.eval_js(confirm_js):
+    confirm_deadline = time.monotonic() + min(4.0, timeout)
+    confirmed_click = False
+    while True:
+        if cdp.eval_js(confirm_js):
+            confirmed_click = True
+            break
+        if time.monotonic() >= confirm_deadline:
+            break
+        time.sleep(0.25)
+    if not confirmed_click:
         _close_import_dialog(cdp, selectors)
-        return False
+        return _fail("import_confirm_button_disabled_or_missing")
 
     poll_js = f"""
     (() => {{
@@ -993,31 +1067,57 @@ def import_github_repo_via_cdp(
       const slug = {json.dumps(repo_slug.lower())};
       const name = {json.dumps(repo_name.lower())};
       const area = document.querySelector("input-area-v2, .input-area-container, fieldset");
-      const areaText = area ? (area.innerText || "").toLowerCase() : "";
-      const hasChip = Array.from(document.querySelectorAll("input-area-v2 button, .input-area-container button"))
-        .some(b => isVis(b) && (b.getAttribute("aria-label") || "").toLowerCase().includes(name));
+      const previewArea = document.querySelector(".attachment-preview-wrapper, uploader-file-preview, file-preview");
+      const areaText = area ? ((area.innerText || area.textContent || "").toLowerCase()) : "";
+      const prevText = previewArea ? ((previewArea.innerText || previewArea.textContent || "").toLowerCase()) : "";
+      const hasCodeLink = Array.from(
+        document.querySelectorAll('input-area-v2 a[href*="github.com"], .input-area-container a[href*="github.com"], .attachment-preview-wrapper a[href*="github.com"], [data-test-id="code-link-preview-container"]')
+      ).some(el => {{
+        if (!isVis(el)) return false;
+        const h = (el.getAttribute("href") || "").toLowerCase();
+        const tx = (el.textContent || "").toLowerCase();
+        return h.includes(slug) || h.includes(name) || tx.includes(slug) || tx.includes(name);
+      }});
+      const hasChip = Array.from(
+        document.querySelectorAll('input-area-v2 button, input-area-v2 [aria-label], .input-area-container button, .attachment-preview-wrapper [aria-label], [data-test-id="uploaded-file"]')
+      ).some(b => {{
+        if (!isVis(b)) return false;
+        const lbl = (b.getAttribute("aria-label") || "").toLowerCase();
+        const tx = (b.innerText || b.textContent || "").toLowerCase();
+        return lbl.includes(slug) || lbl.includes(name) || tx.includes(slug) || tx.includes(name);
+      }});
+      const importing = Array.from(
+        document.querySelectorAll('input-area-v2 mat-progress-bar, input-area-v2 mat-progress-spinner, input-area-v2 [role="progressbar"], .attachment-preview-wrapper [role="progressbar"], .cdk-overlay-pane [role="progressbar"], [role="dialog"] [role="progressbar"]')
+      ).some(isVis);
       return {{
         dialogOpen,
-        attached: hasChip || areaText.includes(slug) || areaText.includes(name),
+        attached: hasCodeLink || hasChip || areaText.includes(slug) || areaText.includes(name) || prevText.includes(slug) || prevText.includes(name),
+        importing,
         dialogError,
       }};
     }})()
     """
     deadline = time.monotonic() + timeout
+    last_st: Dict[str, Any] = {}
     while time.monotonic() < deadline:
         time.sleep(0.5)
         st = cdp.eval_js(poll_js)
         if isinstance(st, dict):
+            last_st = st
             if st.get("dialogOpen") and st.get("dialogError"):
                 _close_import_dialog(cdp, selectors)
-                return False
-            if (not st.get("dialogOpen")) and st.get("attached"):
+                return _fail(f"dialog_error:{str(st['dialogError'])[:80]}")
+            if (not st.get("dialogOpen")) and st.get("attached") and (not st.get("importing")):
                 time.sleep(0.3)
                 _dismiss_overlay(cdp)
                 return True
 
-    _close_import_dialog(cdp, selectors)
-    return False
+    if last_st.get("dialogOpen"):
+        _close_import_dialog(cdp, selectors)
+        return _fail("timeout_dialog_still_open")
+    if last_st.get("importing"):
+        return _fail("timeout_still_importing")
+    return _fail("timeout_no_chip_detected")
 
 
 def _select_file_input_node_id(cdp: CDPSession, root_id: int, suffix: str) -> int:
@@ -1112,6 +1212,16 @@ def _wait_for_upload_completion(
         const hasChip = Array.from(prev.querySelectorAll('uploader-file-preview, file-preview, [data-test-id*="file-preview"], mat-chip')).some(isVis);
         if (hasChip) {{
           return {{ status: "attached", tooltip: "" }};
+        }}
+      }}
+      if (area) {{
+        const busyBtn = Array.from(
+          area.querySelectorAll(
+            'gem-icon-button[aria-disabled="true"], button[aria-disabled="true"][aria-label*="Send" i], button[aria-disabled="true"][aria-label*="发送"], button[aria-disabled="true"][aria-label*="傳送"], button[aria-disabled="true"][aria-label*="送信"]'
+          )
+        ).some(isVis);
+        if (busyBtn) {{
+          return {{ status: "uploading", tooltip: "" }};
         }}
       }}
       return {{ status: "unknown", tooltip: "" }};
@@ -1496,10 +1606,18 @@ def submit_prompt(
             and injected_len >= 10
             and int(cur.get("composerLength", injected_len)) <= max(5, injected_len // 4)
         )
+        composer_still_full = (
+            "composerLength" in cur
+            and injected_len >= 20
+            and int(cur.get("composerLength", 0)) >= injected_len // 2
+        )
+        generating_confirmed = bool(cur.get("hasStopButton")) or (
+            bool(cur.get("isGenerating")) and not composer_still_full
+        )
         confirmed = (
             int(cur.get("responseCount", 0)) > base_resp_count
             or (bool(latest_resp) and latest_resp != base_last_resp)
-            or bool(cur.get("isGenerating"))
+            or generating_confirmed
             or int(cur.get("userQueryCount", 0)) > base_uq_count
             or (bool(latest_uq) and latest_uq != base_last_uq)
             or composer_cleared
@@ -1550,12 +1668,14 @@ def poll_for_response(
     stable_ticks = 0
     last_candidate = ""
     current_href = GEMINI_APP_URL
+    last_state: Dict[str, Any] = {}
     deadline = time.monotonic() + timeout_sec
 
     time.sleep(min(1.5, poll_interval * 2))
 
     while time.monotonic() < deadline:
         state = inspect_page_state(cdp, selectors)
+        last_state = state
         current_href = str(state.get("href") or current_href)
 
         if state.get("approvalPrompt"):
@@ -1570,8 +1690,12 @@ def poll_for_response(
         latest = str(state.get("lastResponse") or "").strip()
         is_generating = bool(state.get("isGenerating"))
         err_banner = state.get("errorBanner")
+        send_tip = str(state.get("sendButtonTooltip") or "")
 
         has_new_output = bool(latest) and (count > baseline_count or latest != baseline_last_text.strip())
+
+        if not is_generating and not has_new_output and is_failed_upload_tooltip(send_tip):
+            raise CDPError(f"Gemini upload failed before generation started ({send_tip}) at {current_href}.")
 
         if err_banner and not is_generating and not has_new_output:
             return latest, current_href, None, str(err_banner)
@@ -1591,6 +1715,15 @@ def poll_for_response(
 
         time.sleep(poll_interval)
 
+    still_gen = bool(last_state.get("isGenerating"))
+    has_partial = bool(last_candidate)
+    extra = (
+        f"is_generating={still_gen}, has_partial_output={has_partial}, "
+        f"composer_chars={last_state.get('composerLength', '?')}, "
+        f"send_button={last_state.get('sendButtonState', '?')}"
+    )
+    collect_hint = " Gemini is still generating — re-run with --collect-only." if still_gen else ""
     raise CDPError(
-        f"Timed out after {int(timeout_sec)}s waiting for Gemini {mode} response at {current_href}"
+        f"Timed out after {int(timeout_sec)}s waiting for Gemini {mode} response at {current_href} "
+        f"({extra}).{collect_hint}"
     )

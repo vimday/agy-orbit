@@ -47,6 +47,19 @@ FAILED_UPLOAD_KEYWORDS: Tuple[str, ...] = (
     "アップロードに失敗",
 )
 
+EXACT_APPROVAL_KEYWORDS: Tuple[str, ...] = (
+    "Allow",
+    "Confirm",
+    "Continue",
+    "允许",
+    "允許",
+    "确认",
+    "確認",
+    "继续",
+    "繼續",
+    "許可",
+)
+
 DEFAULT_SENSITIVE_GLOBS: List[str] = [
     ".env",
     ".env.*",

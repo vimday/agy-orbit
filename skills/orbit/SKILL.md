@@ -42,7 +42,7 @@ Run `orbit.py` asynchronously via `run_command` (with `--cwd "$PWD"`) so multi-m
 ## Exit Codes & Context Modes
 
 - **`0`**: Reply received and printed to stdout (archived under `~/.local/share/agy-orbit/logs/`).
-- **`2`**: CDP / sign-in / web error banner or browser approval pause (check stderr; run `--doctor` or confirm in Reviewer Chrome then `--collect-only`).
+- **`2`**: CDP / sign-in / web error banner or browser approval pause (check stderr; if Gemini is still generating or after browser approval, re-run with `--collect-only`; `--prompt` and `--prompt-file` work as aliases for `-m` and `--message-file`).
 - **`15`**: Outbound secret or `.orbitignore` match blocked transmission. Remove secrets or pass `--redact` to strip matched file diffs completely and mask inline tokens.
 
 Context modes (`--context`, never runs `git push`): `auto` *(omits empty diff, embeds `<=5KB` inline, uploads `>5KB` silently via CDP)*, `upload`, `diff`, `github` *(imports the pushed GitHub repo/branch snapshot via Gemini's **Import Code** dialog — works with private repos once GitHub is connected in Gemini)*, `none` *(text-only follow-up)*.
