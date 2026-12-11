@@ -292,6 +292,9 @@ def find_chrome_binary() -> Optional[str]:
             os.path.join(prog_x86, r"Google\Chrome\Application\chrome.exe"),
             os.path.join(local_app, r"Google\Chrome\Application\chrome.exe"),
             os.path.join(prog, r"Microsoft\Edge\Application\msedge.exe"),
+            os.path.join(prog_x86, r"Microsoft\Edge\Application\msedge.exe"),
+            os.path.join(prog, r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+            os.path.join(local_app, r"BraveSoftware\Brave-Browser\Application\brave.exe"),
         ]
     for path in candidates:
         if path and Path(path).exists():
