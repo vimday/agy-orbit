@@ -95,6 +95,9 @@ class MockCDPServer:
         self.bring_to_front_count: int = 0
         self.mouse_click_count: int = 0
         self.mouse_click_submits: bool = False
+        self.closed_tab_ids: List[str] = []
+        self.import_confirm_clicks_ignored: bool = False
+        self.import_mouse_click_attaches: bool = False
         self.drop_ws_once: bool = False
         self._ws_state_eval_count: int = 0
 
@@ -123,6 +126,16 @@ class MockCDPServer:
                     self._send_json(
                         [{k: v for k, v in t.items() if not k.startswith("_")} for t in parent.tabs.values()]
                     )
+                elif self.path.startswith("/json/close/"):
+                    cid = urllib.parse.unquote(self.path.split("/json/close/", 1)[1])
+                    parent.tabs.pop(cid, None)
+                    parent.closed_tab_ids.append(cid)
+                    body = b"Target is closing"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
                 else:
                     self.send_error(404)
 
@@ -272,6 +285,9 @@ class MockCDPServer:
                     )
                     self.send_button_disabled = False
                     self.send_button_tooltip = ""
+                    tab["_send_button_state"] = "ready"
+                    tab["_is_generating"] = False
+                    tab["_has_stop_button"] = False
                     self._ws_send(conn, json.dumps({"id": req_id, "result": {}}))
                 elif method == "DOM.getDocument":
                     self._ws_send(conn, json.dumps({"id": req_id, "result": {"root": {"nodeId": 1}}}))
@@ -329,7 +345,13 @@ class MockCDPServer:
                 elif method == "Input.dispatchMouseEvent":
                     if params.get("type") == "mouseReleased":
                         self.mouse_click_count += 1
-                        if self.mouse_click_submits:
+                        if self._import_dialog_open and self.import_mouse_click_attaches:
+                            self._import_dialog_open = False
+                            self._import_input_focused = False
+                            self.imported_repo_urls.append("".join(self._import_buf))
+                            self._import_buf.clear()
+                            self._repo_attached = True
+                        elif self.mouse_click_submits:
                             self.submitted_chunks.append("".join(cur_buf))
                             cur_buf.clear()
                             if not orbit.extract_thread_id(tab["url"]):
@@ -385,6 +407,8 @@ class MockCDPServer:
             return tab["url"]
         if 'document.execCommand("insertText"' in expr:
             return False
+        if "orbitImportConfirmCoords" in expr:
+            return {"x": 300.0, "y": 400.0} if self._import_dialog_open else None
         if "r.left + r.width / 2" in expr:
             return {"x": 120.0, "y": 240.0} if self.mouse_click_submits else None
         if "composerProbes" in expr:
@@ -492,6 +516,8 @@ class MockCDPServer:
         if "kws.includes(t)" in expr:
             if not self._import_dialog_open:
                 return False
+            if self.import_confirm_clicks_ignored:
+                return True
             if self.import_dialog_error:
                 self._import_input_focused = False
                 self._import_buf.clear()
@@ -1940,7 +1966,100 @@ assert(!matchesExactApprovalKw("Allow once", "Allow"), "Allow once must not matc
             rc = orbit.main([*self._base_args("conv:dup-tabs"), "--cwd", str(ws), "--doctor"])
         self.assertEqual(rc, orbit.EXIT_OK)
         self.assertIn("responses=1", doc_out.getvalue())
-        self.assertIn("[TAB_WARNING]: Found 2 open Chrome tabs", doc_err.getvalue())
+        self.assertIn("[TAB_CLEANUP]: Closed 1 duplicate unloaded Chrome tab(s)", doc_err.getvalue())
+        self.assertIn("tab-zombie", self.server.closed_tab_ids)
+        self.assertNotIn("tab-zombie", self.server.tabs)
+
+        # Two hydrated tabs with distinct titles are preserved with a warning instead of being closed
+        self.server.tabs["tab-hydrated-2"] = {
+            "id": "tab-hydrated-2",
+            "type": "page",
+            "url": thread_url,
+            "title": "Orbit Engineering Audit - Google Gemini",
+            "webSocketDebuggerUrl": f"ws://127.0.0.1:{self.server.ws_port}/devtools/page/tab-hydrated-2",
+            "_responses": ["Hydrated response."],
+        }
+        warn_err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(warn_err):
+            rc2 = orbit.main([*self._base_args("conv:dup-tabs"), "--cwd", str(ws), "--doctor"])
+        self.assertEqual(rc2, orbit.EXIT_OK)
+        self.assertIn("[TAB_WARNING]: Found 2 open Chrome tabs", warn_err.getvalue())
+        self.assertIn("tab-hydrated-2", self.server.tabs)
+
+    def test_doctor_reports_stuck_stop_collect_ready_and_send_recovers_ghost_stop(self) -> None:
+        ws = Path(self.tmpdir.name) / "ghost-stop-ws"
+        ws.mkdir()
+        self.server.reply_queue.extend(["Round 1 done.", "Round 2 after reload."])
+        rc1 = orbit.main([*self._base_args("conv:ghost-stop"), "--cwd", str(ws), "-m", "Round 1"])
+        self.assertEqual(rc1, orbit.EXIT_OK)
+
+        rec = orbit.LockedJsonStore(self.data_dir / "sessions.json").get("conv:ghost-stop")
+        assert rec is not None
+        tab = self.server.tabs[str(rec["tab_id"])]
+        tab["_is_generating"] = True
+        tab["_has_stop_button"] = True
+        tab["_send_button_state"] = "stop"
+        tab["_last_response_has_actions"] = True
+        tab["_last_response_has_spinner"] = False
+
+        doc_out = io.StringIO()
+        doc_err = io.StringIO()
+        with contextlib.redirect_stdout(doc_out), contextlib.redirect_stderr(doc_err):
+            rc_doc = orbit.main([*self._base_args("conv:ghost-stop"), "--cwd", str(ws), "--doctor"])
+        self.assertEqual(rc_doc, orbit.EXIT_OK)
+        self.assertIn("generating=False(stuck_stop)", doc_out.getvalue())
+        self.assertIn("[COLLECT_READY]", doc_err.getvalue())
+
+        send_out = io.StringIO()
+        send_err = io.StringIO()
+        with contextlib.redirect_stdout(send_out), contextlib.redirect_stderr(send_err):
+            rc2 = orbit.main([*self._base_args("conv:ghost-stop"), "--cwd", str(ws), "-m", "Round 2"])
+        self.assertEqual(rc2, orbit.EXIT_OK)
+        self.assertIn("Round 2 after reload.", send_out.getvalue())
+        self.assertIn("clear stuck Stop button before sending", send_err.getvalue())
+
+    def test_import_code_dialog_retries_with_mouse_click_and_fast_aborts_when_stalled(self) -> None:
+        self.server.tabs["tab-imp"] = {
+            "id": "tab-imp",
+            "type": "page",
+            "url": "https://gemini.google.com/app",
+            "title": "Google Gemini",
+            "webSocketDebuggerUrl": f"ws://127.0.0.1:{self.server.ws_port}/devtools/page/tab-imp",
+            "_responses": [],
+        }
+        ws_url = str(self.server.tabs["tab-imp"]["webSocketDebuggerUrl"])
+        self.server.import_confirm_clicks_ignored = True
+        self.server.import_mouse_click_attaches = True
+        with orbit.CDPSession(ws_url, timeout=5.0) as cdp:
+            ok = orbit_browser.import_github_repo_via_cdp(
+                cdp,
+                orbit.load_selectors(),
+                "https://github.com/vimday/agy-orbit",
+                branch="main",
+                timeout=1.5,
+            )
+        self.assertTrue(ok)
+        self.assertGreaterEqual(self.server.bring_to_front_count, 1)
+        self.assertGreaterEqual(self.server.mouse_click_count, 1)
+
+        self.server._repo_attached = False
+        self.server.import_mouse_click_attaches = False
+        reasons: List[str] = []
+        t0 = time.monotonic()
+        with orbit.CDPSession(ws_url, timeout=5.0) as cdp:
+            ok_fail = orbit_browser.import_github_repo_via_cdp(
+                cdp,
+                orbit.load_selectors(),
+                "https://github.com/vimday/agy-orbit",
+                branch="main",
+                timeout=1.0,
+                reason_out=reasons,
+            )
+        elapsed = time.monotonic() - t0
+        self.assertFalse(ok_fail)
+        self.assertEqual(reasons, ["timeout_dialog_still_open"])
+        self.assertLess(elapsed, 0.9)
+        self.assertGreaterEqual(self.server.import_dialog_closed_count, 1)
 
     def test_poll_auto_reconnects_after_transient_websocket_drop(self) -> None:
         ws = Path(self.tmpdir.name) / "ws-reconn-ws"
@@ -2120,7 +2239,7 @@ assert(!matchesExactApprovalKw("Allow once", "Allow"), "Allow once must not matc
     def test_plugin_manifest_and_skill_md_strict_compliance(self) -> None:
         manifest = json.loads(PLUGIN_JSON.read_text(encoding="utf-8"))
         self.assertEqual(manifest["name"], "orbit")
-        self.assertEqual(manifest["version"], "2.4.0")
+        self.assertEqual(manifest["version"], "2.4.1")
         self.assertFalse(manifest["name"].startswith(("antigravity", "gemini", "claude", "cursor")))
         self.assertFalse(
             manifest["displayName"].lower().startswith(("antigravity", "gemini", "claude", "cursor"))

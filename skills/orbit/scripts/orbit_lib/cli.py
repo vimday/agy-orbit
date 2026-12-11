@@ -22,6 +22,7 @@ from .cdp import (
     extract_thread_id,
     find_bound_tab_ws_url,
     open_or_reuse_tab,
+    prune_duplicate_zombie_tabs,
 )
 from .config import load_config, load_selectors, save_config
 from .constants import (
@@ -358,6 +359,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         expected_url=expected_thread_url or GEMINI_APP_URL,
                     )
                     active_model = str(state.get("activeModel") or "unknown")
+                    stuck_stop = browser.is_stuck_stop_state(state)
+                    gen_display = "False(stuck_stop)" if stuck_stop else str(bool(state.get("isGenerating")))
                     print(
                         f"[1/2] Connected to {info.get('Browser', 'Chromium')} "
                         f"on 127.0.0.1:{cfg.port} (proxy bypassed)"
@@ -368,20 +371,35 @@ def main(argv: Optional[List[str]] = None) -> int:
                         f"configured={{mode={cfg.mode}, model={cfg.model}, thinking={cfg.thinking}}}, "
                         f"round={existing.get('round', 0)}, "
                         f"state={existing.get('last_state') or 'NEW'}, "
-                        f"generating={bool(state.get('isGenerating'))}, "
+                        f"generating={gen_display}, "
                         f"responses={state.get('responseCount', 0)}, "
                         f"last_actions={bool(state.get('lastResponseHasActions'))}, "
                         f"composer_chars={state.get('composerLength', 0)}, "
                         f"vis={state.get('documentVisibility') or '?'})"
                     )
-                    dup_tabs = count_matching_thread_tabs(
-                        cfg.port, expected_thread_url or str(state.get("href") or "")
+                    if stuck_stop:
+                        print(
+                            "[COLLECT_READY]: Latest response already rendered action bar despite "
+                            "Stop button — re-run with --collect-only to collect it.",
+                            file=sys.stderr,
+                        )
+                    target_thread_url = expected_thread_url or str(state.get("href") or "")
+                    pruned_zombies = prune_duplicate_zombie_tabs(
+                        cfg.port,
+                        target_thread_url,
+                        str(target.get("id") or ""),
                     )
+                    if pruned_zombies > 0:
+                        print(
+                            f"[TAB_CLEANUP]: Closed {pruned_zombies} duplicate unloaded Chrome tab(s) "
+                            f"for {target_thread_url}.",
+                            file=sys.stderr,
+                        )
+                    dup_tabs = count_matching_thread_tabs(cfg.port, target_thread_url)
                     if dup_tabs > 1:
                         print(
                             f"[TAB_WARNING]: Found {dup_tabs} open Chrome tabs for "
-                            f"{expected_thread_url or state.get('href')}; close duplicate background tabs "
-                            "to avoid stale state.",
+                            f"{target_thread_url}; close duplicate background tabs to avoid stale state.",
                             file=sys.stderr,
                         )
                     if not args.session and not env_conv and not existing:
@@ -497,6 +515,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         target, is_new_thread, expected_thread_url = open_or_reuse_tab(
             cfg.port, existing if existing else None
         )
+        if expected_thread_url:
+            pruned = prune_duplicate_zombie_tabs(cfg.port, expected_thread_url, str(target.get("id") or ""))
+            if pruned > 0:
+                print(
+                    f"[TAB_CLEANUP]: Closed {pruned} duplicate unloaded Chrome tab(s) for "
+                    f"{expected_thread_url}.",
+                    file=sys.stderr,
+                )
         ws_url = target.get("webSocketDebuggerUrl")
         if not isinstance(ws_url, str) or not ws_url:
             raise CDPError(
@@ -576,6 +602,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                     baseline_count = max(0, baseline_count - 1)
                     baseline_last = ""
             else:
+                if (
+                    browser.is_stuck_stop_state(pre_state)
+                    and str(pre_state.get("sendButtonState") or "") == "stop"
+                    and browser.recover_stuck_stop_state(cdp, selectors, expected_url=expected_thread_url)
+                ):
+                    print(
+                        "[SESSION_STATE]: Reloaded bound Gemini thread to clear stuck Stop button "
+                        "before sending.",
+                        file=sys.stderr,
+                    )
+                    pre_state = browser.inspect_page_state(cdp, selectors)
+                    baseline_count = int(pre_state.get("responseCount", 0))
+                    baseline_last = str(pre_state.get("lastResponse") or "")
                 if browser.is_failed_upload_tooltip(str(pre_state.get("sendButtonTooltip") or "")):
                     if browser.recover_failed_upload_state(cdp, selectors, expected_url=expected_thread_url):
                         print(

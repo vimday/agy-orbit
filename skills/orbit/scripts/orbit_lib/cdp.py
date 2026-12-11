@@ -434,6 +434,76 @@ def _select_best_matching_tab(
     return min(enumerate(matching), key=_rank)[1]
 
 
+def close_tab(port: int, tab_id: str) -> bool:
+    """Close a Chrome tab by target ID via direct local CDP HTTP or Target.closeTarget."""
+    clean_id = tab_id.strip()
+    if not clean_id:
+        return False
+    url = f"http://127.0.0.1:{port}/json/close/{urllib.parse.quote(clean_id, safe='')}"
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with NO_PROXY_OPENER.open(req, timeout=3.0) as resp:
+            status = getattr(resp, "status", 200)
+            if 200 <= int(status) < 300:
+                return True
+    except (urllib.error.URLError, TimeoutError, OSError):
+        pass
+
+    try:
+        version_info = cdp_http_json(port, "/json/version", timeout=3.0)
+        browser_ws = version_info.get("webSocketDebuggerUrl") if isinstance(version_info, dict) else None
+        if isinstance(browser_ws, str) and browser_ws:
+            with CDPSession(browser_ws, timeout=5.0) as browser_cdp:
+                res = browser_cdp.call("Target.closeTarget", {"targetId": clean_id})
+                return bool(res.get("success", True))
+    except CDPError:
+        return False
+    return False
+
+
+def prune_duplicate_zombie_tabs(
+    port: int,
+    thread_url: Optional[str],
+    keep_tab_id: Optional[str],
+) -> int:
+    """Close duplicate unloaded/placeholder tabs ('Google Gemini') sharing the same thread ID."""
+    tid = extract_thread_id(thread_url or "")
+    if not tid:
+        return 0
+    try:
+        raw_targets = cdp_http_json(port, "/json/list", timeout=3.0)
+    except CDPError:
+        return 0
+    if not isinstance(raw_targets, list):
+        return 0
+    matching = [
+        t
+        for t in raw_targets
+        if isinstance(t, dict) and t.get("type") == "page" and extract_thread_id(str(t.get("url", ""))) == tid
+    ]
+    if len(matching) <= 1:
+        return 0
+
+    kept = next((p for p in matching if keep_tab_id and p.get("id") == keep_tab_id), None)
+    if kept is None:
+        kept = _select_best_matching_tab(matching, tid, keep_tab_id)
+    if kept is None:
+        return 0
+    kept_id = str(kept.get("id") or "")
+    has_hydrated_peer = any(not _is_generic_gemini_title(str(p.get("title") or "")) for p in matching)
+    if not has_hydrated_peer and not kept_id:
+        return 0
+
+    closed = 0
+    for page in matching:
+        pid = str(page.get("id") or "")
+        if not pid or pid == kept_id:
+            continue
+        if _is_generic_gemini_title(str(page.get("title") or "")) and close_tab(port, pid):
+            closed += 1
+    return closed
+
+
 def count_matching_thread_tabs(port: int, thread_url: Optional[str]) -> int:
     """Return number of open Chrome page tabs pointing to the same Gemini thread ID."""
     tid = extract_thread_id(thread_url or "")

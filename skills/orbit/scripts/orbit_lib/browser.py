@@ -597,6 +597,37 @@ def is_failed_upload_tooltip(tooltip: str) -> bool:
     return any(kw.lower() in low for kw in FAILED_UPLOAD_KEYWORDS)
 
 
+def is_stuck_stop_state(state: Dict[str, Any]) -> bool:
+    """Return True when the Stop button stays visible after the latest response already finished."""
+    return (
+        bool(state.get("isGenerating"))
+        and bool(state.get("hasStopButton"))
+        and not bool(state.get("hasProgress"))
+        and not bool(state.get("lastResponseHasSpinner"))
+        and bool(state.get("lastResponseHasActions"))
+    )
+
+
+def recover_stuck_stop_state(
+    cdp: CDPSession,
+    selectors: Dict[str, Any],
+    *,
+    expected_url: Optional[str] = None,
+) -> bool:
+    """Reload a bound Gemini thread to clear a stuck Stop button left over from a finished turn."""
+    state = inspect_page_state(cdp, selectors)
+    if not is_stuck_stop_state(state):
+        return True
+    href = str(state.get("href") or "")
+    target_url = expected_url or (href if extract_thread_id(href) else "")
+    if not target_url:
+        return False
+    cdp.call("Page.navigate", {"url": target_url})
+    time.sleep(0.8)
+    refreshed = wait_for_composer(cdp, selectors, timeout=25.0, expected_url=target_url)
+    return str(refreshed.get("sendButtonState") or "") != "stop"
+
+
 def clear_failed_uploads(cdp: CDPSession) -> bool:
     """Clear failed/stale attachment chips and reset non-empty file inputs on the page."""
     js = """
@@ -1068,6 +1099,44 @@ def _close_import_dialog(cdp: CDPSession, selectors: Dict[str, Any]) -> None:
         _dismiss_overlay(cdp)
 
 
+def _cdp_mouse_click_import_confirm(cdp: CDPSession, selectors: Dict[str, Any]) -> bool:
+    """Click the active Import confirm button in the dialog using real CDP mouse coordinates."""
+    confirm_kws = selectors.get("import_confirm_keywords", ["导入", "Import"])
+    coords_js = f"""
+    (() => {{
+      /* orbitImportConfirmCoords */
+      const kws = {json.dumps([k.lower() for k in confirm_kws])};
+      const btns = Array.from(document.querySelectorAll('.cdk-overlay-pane button, [role="dialog"] button, mat-dialog-container button'));
+      for (const b of btns) {{
+        if (b.disabled || b.getAttribute("aria-disabled") === "true") continue;
+        const r = b.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        const t = (b.innerText || "").trim().toLowerCase();
+        if (kws.includes(t)) {{
+          return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }};
+        }}
+      }}
+      return null;
+    }})()
+    """
+    pos = cdp.eval_js(coords_js)
+    if not isinstance(pos, dict) or "x" not in pos or "y" not in pos:
+        return False
+    x = float(pos["x"])
+    y = float(pos["y"])
+    with contextlib.suppress(CDPError):
+        cdp.call(
+            "Input.dispatchMouseEvent",
+            {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1},
+        )
+        cdp.call(
+            "Input.dispatchMouseEvent",
+            {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1},
+        )
+        return True
+    return False
+
+
 def import_github_repo_via_cdp(
     cdp: CDPSession,
     selectors: Dict[str, Any],
@@ -1249,7 +1318,12 @@ def import_github_repo_via_cdp(
       }};
     }})()
     """
-    deadline = time.monotonic() + timeout
+    poll_start = time.monotonic()
+    deadline = poll_start + timeout
+    retry_after = min(5.0, max(0.05, timeout * 0.2))
+    stall_abort_after = min(10.0, max(0.1, timeout * 0.35))
+    retried_confirm = False
+    stalled_since: Optional[float] = None
     last_st: Dict[str, Any] = {}
     while time.monotonic() < deadline:
         time.sleep(0.5)
@@ -1263,6 +1337,25 @@ def import_github_repo_via_cdp(
                 time.sleep(0.3)
                 _dismiss_overlay(cdp)
                 return True
+            if st.get("dialogOpen") and (not st.get("importing")) and (not st.get("attached")):
+                now = time.monotonic()
+                if not retried_confirm and (now - poll_start) >= retry_after:
+                    retried_confirm = True
+                    stalled_since = now
+                    with contextlib.suppress(CDPError):
+                        cdp.call("Page.bringToFront")
+                    if not _cdp_mouse_click_import_confirm(cdp, selectors):
+                        with contextlib.suppress(CDPError):
+                            cdp.eval_js(confirm_js)
+                elif (
+                    retried_confirm
+                    and stalled_since is not None
+                    and (now - stalled_since) >= stall_abort_after
+                ):
+                    _close_import_dialog(cdp, selectors)
+                    return _fail("timeout_dialog_still_open")
+            else:
+                stalled_since = None
 
     if last_st.get("dialogOpen"):
         _close_import_dialog(cdp, selectors)
@@ -2002,14 +2095,7 @@ def poll_for_response(
             if err_banner and not is_generating and not has_new_output:
                 return latest, current_href, None, str(err_banner)
 
-            stuck_stop_complete = (
-                has_new_output
-                and is_generating
-                and bool(state.get("hasStopButton"))
-                and not bool(state.get("hasProgress"))
-                and not bool(state.get("lastResponseHasSpinner"))
-                and bool(state.get("lastResponseHasActions"))
-            )
+            stuck_stop_complete = has_new_output and is_stuck_stop_state(state)
             effective_complete = (has_new_output and not is_generating) or stuck_stop_complete
             required_ticks = max(stable_needed, 5) if stuck_stop_complete else stable_needed
 

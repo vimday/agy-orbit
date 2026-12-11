@@ -28,6 +28,7 @@ from orbit_lib.cdp import (  # noqa: E402
     CDPSession,
     WebSocketConnection,
     cdp_http_json,
+    close_tab,
     count_matching_thread_tabs,
     create_new_tab,
     ensure_reviewer_browser,
@@ -35,6 +36,7 @@ from orbit_lib.cdp import (  # noqa: E402
     find_bound_tab_ws_url,
     find_chrome_binary,
     open_or_reuse_tab,
+    prune_duplicate_zombie_tabs,
 )
 from orbit_lib.cli import build_arg_parser, ensure_utf8_stdio  # noqa: E402
 from orbit_lib.cli import main as _cli_main  # noqa: E402
@@ -90,6 +92,7 @@ __all__ = [
     "build_arg_parser",
     "build_payload",
     "cdp_http_json",
+    "close_tab",
     "collect_committed_range_diff",
     "collect_git_snapshot",
     "count_matching_thread_tabs",
@@ -113,6 +116,7 @@ __all__ = [
     "normalize_github_url",
     "open_or_reuse_tab",
     "poll_for_response",
+    "prune_duplicate_zombie_tabs",
     "resolve_session_key",
     "run_git",
     "safe_slug",
