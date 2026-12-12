@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import platform
+import shutil
 import socket
 import struct
 import subprocess
@@ -300,26 +301,36 @@ def find_chrome_binary() -> Optional[str]:
             "/Applications/Chromium.app/Contents/MacOS/Chromium",
         ]
     elif sys_name == "Linux":
-        candidates = [
-            "/usr/bin/google-chrome",
-            "/usr/bin/google-chrome-stable",
-            "/usr/bin/chromium",
-            "/usr/bin/chromium-browser",
-            "/usr/bin/brave-browser",
+        linux_bins = [
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium",
+            "chromium-browser",
+            "brave-browser",
+            "microsoft-edge",
+            "microsoft-edge-stable",
         ]
+        candidates = [f"/usr/bin/{name}" for name in linux_bins]
+        for name in linux_bins:
+            found = shutil.which(name)
+            if found and found not in candidates:
+                candidates.append(found)
     elif sys_name == "Windows":
-        local_app = os.environ.get("LOCALAPPDATA", "")
-        prog = os.environ.get("PROGRAMFILES", r"C:\Program Files")
-        prog_x86 = os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")
-        candidates = [
-            os.path.join(prog, r"Google\Chrome\Application\chrome.exe"),
-            os.path.join(prog_x86, r"Google\Chrome\Application\chrome.exe"),
-            os.path.join(local_app, r"Google\Chrome\Application\chrome.exe"),
-            os.path.join(prog, r"Microsoft\Edge\Application\msedge.exe"),
-            os.path.join(prog_x86, r"Microsoft\Edge\Application\msedge.exe"),
-            os.path.join(prog, r"BraveSoftware\Brave-Browser\Application\brave.exe"),
-            os.path.join(local_app, r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        prog = os.environ.get("PROGRAMFILES", r"C:\Program Files").strip()
+        prog_x86 = os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)").strip()
+        win_specs = [
+            (prog, r"Google\Chrome\Application\chrome.exe"),
+            (prog_x86, r"Google\Chrome\Application\chrome.exe"),
+            (local_app, r"Google\Chrome\Application\chrome.exe"),
+            (prog, r"Microsoft\Edge\Application\msedge.exe"),
+            (prog_x86, r"Microsoft\Edge\Application\msedge.exe"),
+            (local_app, r"Microsoft\Edge\Application\msedge.exe"),
+            (prog, r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+            (prog_x86, r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+            (local_app, r"BraveSoftware\Brave-Browser\Application\brave.exe"),
         ]
+        candidates = [os.path.join(base, rel) for base, rel in win_specs if base]
     for path in candidates:
         if path and Path(path).exists():
             return path

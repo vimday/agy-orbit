@@ -24,7 +24,7 @@ if [[ -z "${CHROME_BIN}" ]]; then
       done
       ;;
     Linux)
-      for candidate in google-chrome google-chrome-stable chromium chromium-browser brave-browser; do
+      for candidate in google-chrome google-chrome-stable chromium chromium-browser brave-browser microsoft-edge microsoft-edge-stable; do
         if command -v "${candidate}" >/dev/null 2>&1; then
           CHROME_BIN="$(command -v "${candidate}")"
           break

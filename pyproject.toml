@@ -1,6 +1,6 @@
 [project]
 name = "agy-orbit"
-version = "2.4.1"
+version = "2.4.2"
 description = "Zero-dependency Antigravity <-> Gemini Web CDP collaboration plugin and skill."
 requires-python = ">=3.9"
 

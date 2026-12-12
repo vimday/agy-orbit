@@ -235,7 +235,7 @@ def _handle_config_command(args: argparse.Namespace, work_dir: Path) -> int:
 
 def _resolve_message_text(args: argparse.Namespace) -> str:
     if args.message_file:
-        text = str(args.message_file.read_text(encoding="utf-8"))
+        text = str(args.message_file.read_text(encoding="utf-8-sig", errors="replace"))
     elif args.message is not None:
         text = str(args.message)
     elif not sys.stdin.isatty():

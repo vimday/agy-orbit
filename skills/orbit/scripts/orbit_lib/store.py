@@ -2,19 +2,28 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import importlib
 import json
 import os
 import re
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, TypeVar
 
 _fcntl: Any
 try:
-    import fcntl as _fcntl
+    _fcntl = importlib.import_module("fcntl")
 except ImportError:  # pragma: no cover - Windows fallback
     _fcntl = None
+
+_msvcrt: Any
+try:
+    _msvcrt = importlib.import_module("msvcrt")
+except ImportError:
+    _msvcrt = None
 
 _T = TypeVar("_T")
 
@@ -31,11 +40,36 @@ class LockedJsonStore:
         with open(self._lock_path, "a+", encoding="utf-8") as lock_file:
             if _fcntl is not None:
                 _fcntl.flock(lock_file.fileno(), _fcntl.LOCK_EX)
-            try:
-                return fn()
-            finally:
-                if _fcntl is not None:
+                try:
+                    return fn()
+                finally:
                     _fcntl.flock(lock_file.fileno(), _fcntl.LOCK_UN)
+            if _msvcrt is not None:  # pragma: no cover - Windows file lock
+                lock_file.seek(0, os.SEEK_END)
+                if lock_file.tell() == 0:
+                    lock_file.write("0")
+                    lock_file.flush()
+                lock_file.seek(0)
+                fd = lock_file.fileno()
+                locked = False
+                deadline = time.monotonic() + 10.0
+                while True:
+                    try:
+                        _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            break
+                        time.sleep(0.05)
+                try:
+                    return fn()
+                finally:
+                    if locked:
+                        with contextlib.suppress(OSError):
+                            lock_file.seek(0)
+                            _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)
+            return fn()
 
     def _read_unlocked(self) -> Dict[str, Any]:
         if not self.path.exists():
@@ -52,10 +86,18 @@ class LockedJsonStore:
             with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
                 json.dump(data, tmp_file, indent=2, ensure_ascii=False, sort_keys=True)
                 tmp_file.write("\n")
-            os.replace(tmp_name, self.path)
+            for attempt in range(5):
+                try:
+                    os.replace(tmp_name, self.path)
+                    break
+                except PermissionError:  # pragma: no cover - transient Windows AV/reader lock
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.02 * (attempt + 1))
         finally:
             if os.path.exists(tmp_name):
-                os.unlink(tmp_name)
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name)
 
     def get(self, key: str) -> Optional[Dict[str, Any]]:
         """Return a stored session/config entry by key, or None."""

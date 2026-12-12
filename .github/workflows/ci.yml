@@ -37,6 +37,19 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Check PowerShell syntax (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($f in @("scripts/install.ps1", "skills/orbit/scripts/launch_reviewer_chrome.ps1")) {
+            $tokens = $null
+            $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$tokens, [ref]$errs)
+            if ($errs.Count -gt 0) {
+              $errs | ForEach-Object { Write-Error "$f`: $_" }
+              exit 1
+            }
+          }
       - name: Run Orbit tests with dead proxy env
         env:
           PYTHONUTF8: "1"

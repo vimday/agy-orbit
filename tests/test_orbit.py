@@ -10,6 +10,7 @@ import http.server
 import io
 import json
 import os
+import platform
 import re
 import shutil
 import socket
@@ -23,6 +24,7 @@ import unittest
 import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ORBIT_SCRIPTS_DIR = REPO_ROOT / "skills" / "orbit" / "scripts"
@@ -35,6 +37,7 @@ if str(ORBIT_SCRIPTS_DIR) not in sys.path:
 
 import orbit  # noqa: E402
 from orbit_lib import browser as orbit_browser  # noqa: E402
+from orbit_lib import cdp as orbit_cdp  # noqa: E402
 from orbit_lib import config as orbit_config  # noqa: E402
 
 
@@ -2236,10 +2239,225 @@ assert(!matchesExactApprovalKw("Allow once", "Allow"), "Allow once must not matc
         self.assertEqual(saved.get("last_verdict"), "APPROVE")
         self.assertEqual(saved.get("workspace_root"), str(ws.resolve()))
 
+    def test_windows_browser_discovery_and_explicit_shownormal_launch(self) -> None:
+        win_root = Path(self.tmpdir.name) / "win-env"
+        edge_x86 = win_root / "pf86" / "Microsoft" / "Edge" / "Application" / "msedge.exe"
+        brave_local = win_root / "local" / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe"
+        edge_x86.parent.mkdir(parents=True)
+        edge_x86.write_text("", encoding="utf-8")
+        brave_local.parent.mkdir(parents=True)
+        brave_local.write_text("", encoding="utf-8")
+
+        orig_join = os.path.join
+
+        def _win_join(base: str, *parts: str) -> str:
+            return orig_join(base, *(p.replace("\\", os.sep) for p in parts))
+
+        env_edge = {
+            "PROGRAMFILES": str(win_root / "pf"),
+            "PROGRAMFILES(X86)": str(win_root / "pf86"),
+            "LOCALAPPDATA": "",
+        }
+        with (
+            mock.patch.object(platform, "system", return_value="Windows"),
+            mock.patch.dict(os.environ, env_edge, clear=True),
+            mock.patch.object(os.path, "join", side_effect=_win_join),
+        ):
+            self.assertEqual(orbit_cdp.find_chrome_binary(), str(edge_x86))
+
+        edge_x86.unlink()
+        env_brave = {
+            "PROGRAMFILES": str(win_root / "pf"),
+            "PROGRAMFILES(X86)": str(win_root / "pf86"),
+            "LOCALAPPDATA": str(win_root / "local"),
+        }
+        with (
+            mock.patch.object(platform, "system", return_value="Windows"),
+            mock.patch.dict(os.environ, env_brave, clear=True),
+            mock.patch.object(os.path, "join", side_effect=_win_join),
+        ):
+            self.assertEqual(orbit_cdp.find_chrome_binary(), str(brave_local))
+
+        # Verify ensure_reviewer_browser passes explicit SW_SHOWNORMAL STARTUPINFO on Windows
+        class _FakeStartupInfo:
+            def __init__(self) -> None:
+                self.dwFlags = 0
+                self.wShowWindow = 0
+
+        popen_calls: List[Dict[str, Any]] = []
+
+        def _fake_popen(cmd: List[str], **kwargs: Any) -> Any:
+            popen_calls.append({"cmd": cmd, "kwargs": kwargs})
+            return mock.MagicMock()
+
+        cdp_calls = {"n": 0}
+
+        def _fake_cdp_http(_port: int, _path: str, timeout: float = 5.0) -> Dict[str, Any]:
+            cdp_calls["n"] += 1
+            if cdp_calls["n"] == 1:
+                raise orbit.CDPError("closed")
+            return {"Browser": "Edg/136.0"}
+
+        with (
+            mock.patch.object(platform, "system", return_value="Windows"),
+            mock.patch.object(orbit_cdp, "find_chrome_binary", return_value=str(brave_local)),
+            mock.patch.object(orbit_cdp, "cdp_http_json", side_effect=_fake_cdp_http),
+            mock.patch.object(subprocess, "Popen", side_effect=_fake_popen),
+            mock.patch.object(subprocess, "STARTUPINFO", _FakeStartupInfo, create=True),
+            mock.patch.object(subprocess, "STARTF_USESHOWWINDOW", 1, create=True),
+            mock.patch.object(subprocess, "CREATE_NEW_PROCESS_GROUP", 512, create=True),
+        ):
+            info = orbit_cdp.ensure_reviewer_browser(
+                9222, Path(self.tmpdir.name) / "win-prof", auto_launch=True
+            )
+        self.assertEqual(info["Browser"], "Edg/136.0")
+        self.assertEqual(len(popen_calls), 1)
+        si = popen_calls[0]["kwargs"].get("startupinfo")
+        self.assertIsInstance(si, _FakeStartupInfo)
+        self.assertEqual(si.dwFlags, 1)
+        self.assertEqual(si.wShowWindow, 1)
+
+    def test_run_git_utf8_decoding_and_bom_message_file(self) -> None:
+        repo = Path(self.tmpdir.name) / "utf8-repo"
+        repo.mkdir()
+        subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True
+        )
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+        (repo / "notes.txt").write_text("中文测试 — α + β = γ\n", encoding="utf-8")
+        subprocess.run(["git", "add", "notes.txt"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "commit", "-m", "feat: 支持中文 UTF-8 输出"], cwd=repo, check=True, capture_output=True
+        )
+
+        snap = orbit.collect_git_snapshot(repo)
+        self.assertIn("中文测试 — α + β = γ", snap["diff_patch"])
+
+        bom_file = Path(self.tmpdir.name) / "bom-prompt.md"
+        bom_file.write_bytes("\ufeffBOM prompt check 中文\n".encode())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = orbit.main(
+                [
+                    *self._base_args("conv:bom"),
+                    "--cwd",
+                    str(repo),
+                    "--context",
+                    "none",
+                    "--dry-run",
+                    "--prompt-file",
+                    str(bom_file),
+                ]
+            )
+        self.assertEqual(rc, orbit.EXIT_OK)
+        self.assertNotIn("\ufeff", out.getvalue())
+        self.assertIn("BOM prompt check 中文", out.getvalue())
+
+    def test_katex_markdown_extraction_and_atomic_store_writes(self) -> None:
+        store = orbit.LockedJsonStore(self.data_dir / "concurrent.json")
+        errors: List[Exception] = []
+
+        def _worker(idx: int) -> None:
+            try:
+                for step in range(4):
+                    store.upsert(f"k{idx}", {"step": step})
+            except Exception as exc:  # pragma: no cover - failure path
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+        self.assertEqual(errors, [])
+        all_rows = store.list_all()
+        for i in range(4):
+            self.assertEqual(all_rows[f"k{i}"]["step"], 3)
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            captured_js: List[str] = []
+
+            class _CapCDP:
+                def eval_js(self, expr: str) -> Any:
+                    captured_js.append(expr)
+                    return {}
+
+            orbit_browser.inspect_page_state(_CapCDP(), orbit.load_selectors())  # type: ignore[arg-type]
+            m = re.search(
+                r"const isInsideExcluded = .*?const extractCleanMarkdown = .*?\n      \};",
+                captured_js[0],
+                re.DOTALL,
+            )
+            assert m is not None
+            katex_probe = (
+                "const cfg = { thought_containers: [] };\n"
+                + m.group(0)
+                + """
+const makeEl = (tag, classes, attrs, children, text) => {
+  const el = {
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    className: classes.join(" "),
+    classList: { contains: (c) => classes.includes(c) },
+    childNodes: children || [],
+    textContent: text || "",
+    innerText: text || "",
+    parentNode: null,
+    matches: () => false,
+    closest: (sel) => (classes.some(c => sel.includes(c)) ? el : null),
+    querySelector: (sel) => {
+      for (const ch of el.childNodes) {
+        if (ch.nodeType !== 1) continue;
+        if (sel.includes("annotation") && ch.tagName === "ANNOTATION") return ch;
+        if (sel.includes('math[display="block"]') && ch.tagName === "MATH" && ch._display === "block") return ch;
+        if (sel.includes(".katex-mathml") && ch.classList.contains("katex-mathml")) return ch;
+        const deep = ch.querySelector(sel);
+        if (deep) return deep;
+      }
+      return null;
+    },
+    _display: (attrs && attrs.display) || ""
+  };
+  for (const ch of el.childNodes) ch.parentNode = el;
+  return el;
+};
+const makeText = (v) => ({ nodeType: 3, nodeValue: v, parentNode: null });
+const inlineKatex = makeEl("span", ["katex"], {}, [
+  makeEl("span", ["katex-mathml"], {}, [
+    makeEl("math", [], {}, [
+      makeEl("annotation", [], {}, [], "\\\\Delta \\\\text{PnL}")
+    ])
+  ]),
+  makeEl("span", ["katex-html"], {}, [makeText("ΔPnL")])
+]);
+const blockKatex = makeEl("span", ["katex-display"], {}, [
+  makeEl("span", ["katex"], {}, [
+    makeEl("span", ["katex-mathml"], {}, [
+      makeEl("math", [], { display: "block" }, [
+        makeEl("annotation", [], {}, [], "a^2 + b^2 = c^2")
+      ])
+    ]),
+    makeEl("span", ["katex-html"], {}, [makeText("a2+b2=c2")])
+  ])
+]);
+const root = makeEl("div", [], {}, [
+  makeEl("p", [], {}, [makeText("Metric "), inlineKatex, makeText(" ok.")]),
+  blockKatex
+]);
+const md = extractCleanMarkdown(root);
+if (!md.includes("$\\\\Delta \\\\text{PnL}$")) throw new Error("missing inline tex: " + md);
+if (!md.includes("$$\\na^2 + b^2 = c^2\\n$$")) throw new Error("missing block tex: " + md);
+if (md.includes("ΔPnL") || md.includes("a2+b2=c2")) throw new Error("duplicate katex html leaked: " + md);
+"""
+            )
+            subprocess.run([node_bin, "-e", katex_probe], check=True, capture_output=True, text=True)
+
     def test_plugin_manifest_and_skill_md_strict_compliance(self) -> None:
         manifest = json.loads(PLUGIN_JSON.read_text(encoding="utf-8"))
         self.assertEqual(manifest["name"], "orbit")
-        self.assertEqual(manifest["version"], "2.4.1")
+        self.assertEqual(manifest["version"], "2.4.2")
         self.assertFalse(manifest["name"].startswith(("antigravity", "gemini", "claude", "cursor")))
         self.assertFalse(
             manifest["displayName"].lower().startswith(("antigravity", "gemini", "claude", "cursor"))

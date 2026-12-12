@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import tempfile
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -163,7 +165,23 @@ def save_config(
     for key, val in updates.items():
         if val is not None:
             current[key] = str(val) if isinstance(val, Path) else val
-    target_path.write_text(json.dumps(current, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    fd, tmp_name = tempfile.mkstemp(dir=str(target_path.parent), prefix=f".{target_path.stem}_")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+            json.dump(current, tmp_file, indent=2, ensure_ascii=False)
+            tmp_file.write("\n")
+        for attempt in range(5):
+            try:
+                os.replace(tmp_name, target_path)
+                break
+            except PermissionError:  # pragma: no cover - transient Windows file lock
+                if attempt == 4:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    finally:
+        if os.path.exists(tmp_name):
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
     return target_path
 
 
