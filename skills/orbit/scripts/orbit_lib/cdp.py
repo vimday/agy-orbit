@@ -316,6 +316,9 @@ def find_chrome_binary() -> Optional[str]:
             os.path.join(prog_x86, r"Google\Chrome\Application\chrome.exe"),
             os.path.join(local_app, r"Google\Chrome\Application\chrome.exe"),
             os.path.join(prog, r"Microsoft\Edge\Application\msedge.exe"),
+            os.path.join(prog_x86, r"Microsoft\Edge\Application\msedge.exe"),
+            os.path.join(prog, r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+            os.path.join(local_app, r"BraveSoftware\Brave-Browser\Application\brave.exe"),
         ]
     for path in candidates:
         if path and Path(path).exists():
@@ -350,11 +353,18 @@ def ensure_reviewer_browser(port: int, profile_dir: Path, auto_launch: bool = Tr
     ]
     if platform.system() == "Windows":
         creation_flags = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+        startupinfo_cls = getattr(subprocess, "STARTUPINFO", None)
+        startupinfo: Any = None
+        if startupinfo_cls is not None:
+            startupinfo = startupinfo_cls()
+            startupinfo.dwFlags |= int(getattr(subprocess, "STARTF_USESHOWWINDOW", 1))
+            startupinfo.wShowWindow = 1  # SW_SHOWNORMAL
         subprocess.Popen(
             cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             creationflags=creation_flags,
+            startupinfo=startupinfo,
         )
     else:
         subprocess.Popen(
